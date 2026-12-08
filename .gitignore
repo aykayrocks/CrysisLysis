@@ -1,6 +1,41 @@
+
+# Environment variables and local secrets
 .env
+.env.*
+!.env.example
+
+# SQLite databases and journal files
 *.db
 *.db-wal
 *.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+
+# Python
 __pycache__/
+*.py[cod]
 .coverage
+htmlcov/
+.pytest_cache/
+.venv/
+venv/
+
+# Node and frontend build output
+node_modules/
+frontend/dist/
+*.tsbuildinfo
+*.local
+
+# Deployment tooling
+.vercel/
+
+# Logs
+*.log
+npm-debug.log*
+
+# Editors and operating system files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

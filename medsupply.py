@@ -268,7 +268,7 @@ def evaluate(step=13):
 class HttpErr(Exception):
     def __init__(s, code, msg): s.code, s.msg = code, msg
 
-SESS, _hits, _hl = {}, defaultdict(list), threading.Lock()
+SESS, _hits, _hl, _DEMO = {}, defaultdict(list), threading.Lock(), {}
 def limited(key, n, win):
     now = time.time()
     with _hl:
@@ -293,10 +293,41 @@ if PROD: HEADERS.append(("Strict-Transport-Security", "max-age=31536000"))
 ACCESS = os.environ.get("MS_ACCESS") or "readonly"
 def new_session(uid, visitor=False):
     now = time.time()
-    for k in [k for k, v in SESS.items() if v[1] < now]: SESS.pop(k, None)
+    for k in [k for k, v in SESS.items() if v[1] < now]: SESS.pop(k, None); _DEMO.pop(k, None)
     if len(SESS) > 10000: raise HttpErr(503, "Busy. Please try again shortly.")
     tok = secrets.token_urlsafe(32); SESS[tok] = (uid, now + 3600, visitor)
     return f"sid={tok}; HttpOnly; SameSite=Strict; Path=/; Max-Age=3600" + ("; Secure" if PROD else "")
+
+def _demo_get(tok):
+    return _DEMO.setdefault(tok, {"inv": {}, "transfers": [], "procurement": {}, "next_id": 1})
+
+def _demo_summary(st):
+    if not st["inv"] and not st["transfers"]:
+        R = recs()
+        with conn() as c: ic = c.execute("SELECT COUNT(*) FROM inventory").fetchone()[0]
+    else:
+        with conn() as c:
+            rows = [dict(x) for x in c.execute("""SELECT i.id,i.facility_id f,f.name fn,i.medicine_id m,md.name mn,i.qty,i.expiry,i.safety,i.rate,md.lead_days lead,f.x,f.y
+                FROM inventory i JOIN facilities f ON f.id=i.facility_id JOIN medicines md ON md.id=i.medicine_id""")]
+            prop = [(x[0], x[1], x[2]) for x in c.execute("SELECT dst,medicine_id,qty FROM transfers WHERE status='proposed'")]
+        for r in rows:
+            ov = st["inv"].get(str(r["id"]))
+            if ov is not None: r["qty"] = ov
+        for t in st["transfers"]:
+            if t["status"] == "proposed": prop.append((t["dst"], t["medicine"], t["qty"]))
+        R = analyze(rows, date.today(), prop); ic = len(rows)
+    summary = dict(items_tracked=ic, at_risk=len(R["risks"]), expiring=len(R["expiring"]),
+                   waste_units=sum(x["at_risk_of_waste"] for x in R["expiring"]), transfers=len(R["transfers"]),
+                   units_moved=sum(x["qty"] for x in R["transfers"]), procurement_units=sum(x["order_qty"] for x in R["procurement"]),
+                   procurement_avoided_units=sum(x["covered_by_transfers"] for x in R["procurement"]), simulated=True,
+                   expiry_buckets=[sum(1 for x in R["expiring"] if lo <= x["days_left"] <= hi) for lo, hi in ((-9999, 0), (1, 14), (15, 30), (31, 45), (46, 60))])
+    return summary, R
+
+def _demo_payload(tok):
+    st = _DEMO.get(tok) or {"inv": {}, "transfers": [], "procurement": {}, "next_id": 1}
+    summary, _ = _demo_summary(st)
+    active = bool(st["inv"] or st["transfers"] or st["procurement"])
+    return {"active": active, "inv_overrides": st["inv"], "transfers": st["transfers"], "procurement": st["procurement"], "summary": summary}
 
 class H(BaseHTTPRequestHandler):
     server_version, sys_version = "ms", ""
@@ -377,7 +408,57 @@ class H(BaseHTTPRequestHandler):
             return self.send(200, {"username": u0["username"], "role": u0["role"], "facility_id": u0["facility_id"], "visitor": self.visitor()})
         user = self.auth(); role = user["role"]; fac = user["facility_id"] if role == "manager" else None
         if (m, path) == ("POST", "/api/logout"):
-            tok = SimpleCookie(self.headers.get("Cookie", "")).get("sid"); SESS.pop(tok.value if tok else "", None); return self.send(200, {})
+            tok = SimpleCookie(self.headers.get("Cookie", "")).get("sid")
+            if tok: SESS.pop(tok.value, None); _DEMO.pop(tok.value, None)
+            return self.send(200, {})
+        if path.startswith("/api/demo"):
+            tok_c = SimpleCookie(self.headers.get("Cookie", "")).get("sid")
+            tok = tok_c.value if tok_c else ""
+            if (m, path) == ("GET", "/api/demo"): return self.send(200, _demo_payload(tok))
+            if (m, path) == ("POST", "/api/demo/reset"): _DEMO.pop(tok, None); return self.send(200, _demo_payload(tok))
+            if m == "POST" and path.startswith("/api/demo/inventory/"):
+                try: iid = int(path.rsplit("/", 1)[1])
+                except ValueError: raise HttpErr(404, "Not found.")
+                qty = need_int(body, "qty", 0, 10**6)
+                with conn() as c:
+                    r = c.execute("SELECT id,facility_id FROM inventory WHERE id=?", (iid,)).fetchone()
+                    if not r or (fac is not None and r["facility_id"] != fac): raise HttpErr(404, "Record not found.")
+                st = _demo_get(tok); st["inv"][str(iid)] = qty
+                return self.send(200, _demo_payload(tok))
+            if (m, path) == ("POST", "/api/demo/transfers"):
+                src, dst, med, qty = (need_int(body, k, 1, 10**6) for k in ("src", "dst", "medicine", "qty"))
+                st = _demo_get(tok); _, R = _demo_summary(st)
+                match = next((t for t in R["transfers"] if (t["src"], t["dst"], t["medicine"]) == (src, dst, med)), None)
+                if not match or qty > match["qty"]: raise HttpErr(422, "This transfer is not supported by the current recommendations.")
+                tid = st["next_id"]; st["next_id"] += 1
+                st["transfers"].insert(0, {"id": tid, "src": src, "dst": dst, "src_name": match["src_name"], "dst_name": match["dst_name"],
+                                           "medicine": med, "medicine_name": match["medicine_name"], "qty": qty, "status": "proposed"})
+                return self.send(201, {"id": tid, "state": _demo_payload(tok)})
+            if m == "POST" and path.startswith("/api/demo/transfers/") and path.endswith("/approve"):
+                try: tid = int(path.split("/")[4])
+                except ValueError: raise HttpErr(404, "Not found.")
+                st = _demo_get(tok)
+                t = next((x for x in st["transfers"] if x["id"] == tid), None)
+                if not t: raise HttpErr(404, "Transfer not found.")
+                if t["status"] != "proposed": raise HttpErr(409, "Transfer already processed.")
+                with conn() as c:
+                    s = c.execute("SELECT id,qty,safety FROM inventory WHERE facility_id=? AND medicine_id=?", (t["src"], t["medicine"])).fetchone()
+                    d = c.execute("SELECT id,qty FROM inventory WHERE facility_id=? AND medicine_id=?", (t["dst"], t["medicine"])).fetchone()
+                if not s or not d: raise HttpErr(422, "Inventory record not found.")
+                sq = st["inv"].get(str(s["id"]), s["qty"]); dq = st["inv"].get(str(d["id"]), d["qty"])
+                if sq - t["qty"] < s["safety"]: raise HttpErr(422, "Stock has changed; the source can no longer spare this quantity.")
+                st["inv"][str(s["id"])] = sq - t["qty"]; st["inv"][str(d["id"])] = dq + t["qty"]
+                t["status"] = "executed"
+                return self.send(200, {"id": tid, "status": "executed", "state": _demo_payload(tok)})
+            if (m, path) == ("POST", "/api/demo/procurement"):
+                f_id, m_id = need_int(body, "facility", 1, 10**6), need_int(body, "medicine", 1, 10**6)
+                status = str(body.get("status", ""))
+                if status not in ("approved", "deferred", "pending"): raise HttpErr(422, "Invalid decision status.")
+                st = _demo_get(tok); key = f"{f_id}-{m_id}"
+                if status == "pending": st["procurement"].pop(key, None)
+                else: st["procurement"][key] = status
+                return self.send(200, _demo_payload(tok))
+            raise HttpErr(404, "Not found.")
         if (m, path) == ("GET", "/api/me"): return self.send(200, {"username": user["username"], "role": role, "facility_id": user["facility_id"], "visitor": self.visitor()})
         if path == "/api/audit":
             if m != "GET": raise HttpErr(405, "Audit logs are read-only.")
