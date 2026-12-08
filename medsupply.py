@@ -1,6 +1,6 @@
 """CrysisLysis backend: stockout, expiry, redistribution and procurement engine plus a secure API.
 Standard library only (no third-party dependencies). All data is synthetic."""
-import os, re, io, csv, itertools, sqlite3, json, hashlib, hmac, secrets, time, math, random, threading, queue, contextlib, sys
+import os, re, io, csv, itertools, sqlite3, json, hashlib, hmac, secrets, time, math, random, threading, queue, contextlib, sys, ipaddress
 from collections import defaultdict
 from datetime import date, timedelta
 from http.cookies import SimpleCookie
@@ -275,6 +275,26 @@ def limited(key, n, win):
         h = [t for t in _hits[key] if now - t < win]; h.append(now); _hits[key] = h
         return len(h) > n
 
+def client_ip(peer, forwarded_for=None, trusted_proxies=None):
+    """Resolve a client address only when the immediate peer is explicitly trusted."""
+    try: current = ipaddress.ip_address(peer)
+    except ValueError: return str(peer)
+    configured = os.environ.get("MS_TRUSTED_PROXIES", "") if trusted_proxies is None else trusted_proxies
+    trusted = []
+    for item in configured.split(","):
+        item = item.strip()
+        if not item: continue
+        try: trusted.append(ipaddress.ip_network(item, strict=False))
+        except ValueError: continue
+    def is_trusted(address): return any(address.version == network.version and address in network for network in trusted)
+    if not forwarded_for or not is_trusted(current): return str(current)
+    try: chain = [ipaddress.ip_address(part.strip()) for part in forwarded_for.split(",")]
+    except ValueError: return str(current)
+    for address in reversed(chain):
+        if not is_trusted(current): break
+        current = address
+    return str(current)
+
 def need_int(b, k, lo=0, hi=10**6):
     v = b.get(k)
     if isinstance(v, bool) or not isinstance(v, int) or not lo <= v <= hi:
@@ -364,7 +384,7 @@ class H(BaseHTTPRequestHandler):
             with open(full, "rb") as fh: return self.send(200, fh.read(), TYPES.get(os.path.splitext(full)[1], "application/octet-stream"))
         if not path.startswith("/api/"): raise HttpErr(404, "Not found.")
         if m == "OPTIONS": raise HttpErr(405, "Method not allowed.")
-        ip = self.client_address[0]
+        ip = client_ip(self.client_address[0], self.headers.get("X-Forwarded-For"))
         if limited(("api", ip), int(os.environ.get("MS_RATE", 1200)), 60): raise HttpErr(429, "Too many requests. Please wait a minute.")
         body = {}
         if m != "GET":

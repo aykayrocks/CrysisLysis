@@ -46,6 +46,16 @@ class Engine(unittest.TestCase):
         d = ms.analyze([row(1, 1, 5, 10), row(2, 1, 5, 10), row(3, 1, 600, 10, x=50)], TODAY)   # surplus 150
         self.assertEqual(sum(t["qty"] for t in d["transfers"]), 150)
 
+class TrustedProxy(unittest.TestCase):
+    def test_ignores_forwarded_header_from_untrusted_peer(self):
+        self.assertEqual(ms.client_ip("198.51.100.8", "203.0.113.4", "10.0.0.0/8"), "198.51.100.8")
+    def test_uses_forwarded_client_from_trusted_peer(self):
+        self.assertEqual(ms.client_ip("10.1.2.3", "203.0.113.4", "10.0.0.0/8"), "203.0.113.4")
+    def test_walks_trusted_proxy_chain_from_right(self):
+        self.assertEqual(ms.client_ip("10.1.2.3", "203.0.113.4, 10.2.3.4", "10.0.0.0/8"), "203.0.113.4")
+    def test_invalid_forwarded_header_falls_back_to_peer(self):
+        self.assertEqual(ms.client_ip("10.1.2.3", "not-an-ip", "10.0.0.0/8"), "10.1.2.3")
+
 class Api(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
