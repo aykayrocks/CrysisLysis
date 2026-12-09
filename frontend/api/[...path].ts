@@ -1,7 +1,6 @@
 const allowedMethods = new Set(["GET", "POST", "PATCH"])
 const responseHeaders = [
-  "content-type", "cache-control", "content-disposition", "content-security-policy",
-  "x-content-type-options", "referrer-policy", "x-frame-options",
+  "content-type", "cache-control", "content-disposition",
 ]
 
 export default {

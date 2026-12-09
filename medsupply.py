@@ -787,6 +787,73 @@ class H(BaseHTTPRequestHandler):
             return 200, _demo_payload(tok, fac)
         raise HttpErr(404, "Not found.")
 
+    def transfer_route(self, m, path, body, user, role, fac):
+        """Handle persistent transfer listing, proposal creation, and approval."""
+        if (m, path) == ("GET", "/api/transfers"):
+            with conn() as c:
+                rows = c.execute("""SELECT t.id,t.src,t.dst,fs.name src_name,fd.name dst_name,md.name medicine_name,t.qty,t.status FROM transfers t JOIN medicines md ON md.id=t.medicine_id JOIN facilities fs ON fs.id=t.src JOIN facilities fd ON fd.id=t.dst
+                    WHERE (? IS NULL OR t.src=? OR t.dst=?) ORDER BY t.id DESC LIMIT 40""", (fac, fac, fac)).fetchall()
+            return 200, [dict(x) for x in rows]
+
+        if (m, path) == ("POST", "/api/transfers"):
+            src, dst, med, qty = (need_int(body, k, 1, 10**6) for k in ("src", "dst", "medicine", "qty"))
+            if role == "researcher" or (role == "manager" and dst != fac): raise HttpErr(403, "Not permitted.")
+            with conn() as c:
+                c.execute("BEGIN IMMEDIATE")
+                try:
+                    rows = [dict(x) for x in c.execute(SQL_ROWS)]
+                    prop = [tuple(x) for x in c.execute("SELECT src,dst,medicine_id,qty FROM transfers WHERE status='proposed'")]
+                    current = analyze(rows, date.today(), prop)
+                    match = next((t for t in current["transfers"] if (t["src"], t["dst"], t["medicine"]) == (src, dst, med)), None)
+                    if not match or qty > match["qty"]: raise HttpErr(422, "This transfer is not supported by the current recommendations.")
+                    if c.execute("SELECT 1 FROM transfers WHERE src=? AND dst=? AND medicine_id=? AND status='proposed'", (src, dst, med)).fetchone():
+                        raise HttpErr(409, "This transfer is already proposed.")
+                    tid = c.execute("INSERT INTO transfers(src,dst,medicine_id,qty,created_by) VALUES(?,?,?,?,?)", (src, dst, med, qty, user["id"])).lastrowid
+                    audit(c, user["id"], "transfer_proposed", {"id": tid, "src": src, "dst": dst, "medicine": med, "qty": qty})
+                    c.execute("COMMIT")
+                except BaseException:
+                    c.execute("ROLLBACK")
+                    raise
+            VER[0] += 1
+            return 201, {"id": tid}
+
+        if m == "POST" and path.startswith("/api/transfers/") and path.endswith("/approve"):
+            try: tid = int(path.split("/")[3])
+            except ValueError: raise HttpErr(404, "Not found.")
+            with conn() as c:
+                c.execute("BEGIN IMMEDIATE")
+                try:
+                    t = c.execute("SELECT * FROM transfers WHERE id=?", (tid,)).fetchone()
+                    if not t: raise HttpErr(404, "Transfer not found.")
+                    if role != "admin" and not (role == "manager" and fac == t["src"]): raise HttpErr(403, "Only the supplying facility's manager or an administrator can approve.")
+                    if t["status"] != "proposed": raise HttpErr(409, "Transfer already processed.")
+                    s = c.execute("SELECT i.*,md.lead_days FROM inventory i JOIN medicines md ON md.id=i.medicine_id WHERE i.facility_id=? AND i.medicine_id=?", (t["src"], t["medicine_id"])).fetchone()
+                    d = c.execute("SELECT * FROM inventory WHERE facility_id=? AND medicine_id=?", (t["dst"], t["medicine_id"])).fetchone()
+                    if not s or not d or s["qty"] - t["qty"] < s["safety"]: raise HttpErr(422, "Stock has changed; the source can no longer spare this quantity.")
+                    pending_out = c.execute("SELECT COALESCE(SUM(qty),0) FROM transfers WHERE src=? AND medicine_id=? AND status='proposed'", (t["src"], t["medicine_id"])).fetchone()[0]
+                    target = s["rate"] * (s["lead_days"] + TARGET_DAYS) + s["safety"]
+                    if s["qty"] - pending_out < target: raise HttpErr(422, "Pending transfers would take the source below its target stock.")
+                    rows = [dict(x) for x in c.execute(SQL_ROWS)]
+                    pending = [tuple(x) for x in c.execute(
+                        "SELECT src,dst,medicine_id,qty FROM transfers WHERE status='proposed' AND id<>?", (tid,))]
+                    current = analyze(rows, date.today(), pending)
+                    match = next((x for x in current["transfers"]
+                                  if (x["src"], x["dst"], x["medicine"]) == (t["src"], t["dst"], t["medicine_id"])), None)
+                    if not match or t["qty"] > match["qty"]:
+                        raise HttpErr(422, "Transfer is no longer supported by current recommendations.")
+                    c.execute("UPDATE inventory SET qty=qty-? WHERE id=?", (t["qty"], s["id"]))
+                    c.execute("UPDATE inventory SET qty=qty+? WHERE id=?", (t["qty"], d["id"]))
+                    c.execute("UPDATE transfers SET status='executed',approved_by=? WHERE id=?", (user["id"], tid))
+                    audit(c, user["id"], "transfer_approved", {"id": tid, "qty": t["qty"], "src": t["src"], "dst": t["dst"]})
+                    c.execute("COMMIT")
+                except BaseException:
+                    c.execute("ROLLBACK")
+                    raise
+            VER[0] += 1
+            return 200, {"id": tid, "status": "executed"}
+
+        return None
+
     def dispatch(self):
         _sweep_expired_sessions()
         m = self.command
@@ -979,61 +1046,10 @@ class H(BaseHTTPRequestHandler):
                 c.execute("UPDATE inventory SET qty=? WHERE id=?", (qty, iid))
                 audit(c, user["id"], "inventory_update", {"id": iid, "old": r["qty"], "new": qty})
             VER[0] += 1; return self.send(200, {"id": iid, "qty": qty})
-        if (m, path) == ("GET", "/api/transfers"):
-            with conn() as c:
-                rows = c.execute("""SELECT t.id,t.src,t.dst,fs.name src_name,fd.name dst_name,md.name medicine_name,t.qty,t.status FROM transfers t JOIN medicines md ON md.id=t.medicine_id JOIN facilities fs ON fs.id=t.src JOIN facilities fd ON fd.id=t.dst
-                    WHERE (? IS NULL OR t.src=? OR t.dst=?) ORDER BY t.id DESC LIMIT 40""", (fac, fac, fac)).fetchall()
-            return self.send(200, [dict(x) for x in rows])
-        if (m, path) == ("POST", "/api/transfers"):
-            src, dst, med, qty = (need_int(body, k, 1, 10**6) for k in ("src", "dst", "medicine", "qty"))
-            if role == "researcher" or (role == "manager" and dst != fac): raise HttpErr(403, "Not permitted.")
-            with conn() as c:
-                c.execute("BEGIN IMMEDIATE")
-                try:
-                    rows = [dict(x) for x in c.execute(SQL_ROWS)]
-                    prop = [tuple(x) for x in c.execute("SELECT src,dst,medicine_id,qty FROM transfers WHERE status='proposed'")]
-                    current = analyze(rows, date.today(), prop)
-                    match = next((t for t in current["transfers"] if (t["src"], t["dst"], t["medicine"]) == (src, dst, med)), None)
-                    if not match or qty > match["qty"]: raise HttpErr(422, "This transfer is not supported by the current recommendations.")
-                    if c.execute("SELECT 1 FROM transfers WHERE src=? AND dst=? AND medicine_id=? AND status='proposed'", (src, dst, med)).fetchone():
-                        raise HttpErr(409, "This transfer is already proposed.")
-                    tid = c.execute("INSERT INTO transfers(src,dst,medicine_id,qty,created_by) VALUES(?,?,?,?,?)", (src, dst, med, qty, user["id"])).lastrowid
-                    audit(c, user["id"], "transfer_proposed", {"id": tid, "src": src, "dst": dst, "medicine": med, "qty": qty})
-                    c.execute("COMMIT")
-                except BaseException:
-                    c.execute("ROLLBACK")
-                    raise
-            VER[0] += 1; return self.send(201, {"id": tid})
-        if m == "POST" and path.startswith("/api/transfers/") and path.endswith("/approve"):
-            try: tid = int(path.split("/")[3])
-            except ValueError: raise HttpErr(404, "Not found.")
-            with conn() as c:
-                c.execute("BEGIN IMMEDIATE")
-                try:
-                    t = c.execute("SELECT * FROM transfers WHERE id=?", (tid,)).fetchone()
-                    if not t: raise HttpErr(404, "Transfer not found.")
-                    if role != "admin" and not (role == "manager" and fac == t["src"]): raise HttpErr(403, "Only the supplying facility's manager or an administrator can approve.")
-                    if t["status"] != "proposed": raise HttpErr(409, "Transfer already processed.")
-                    s = c.execute("SELECT i.*,md.lead_days FROM inventory i JOIN medicines md ON md.id=i.medicine_id WHERE i.facility_id=? AND i.medicine_id=?", (t["src"], t["medicine_id"])).fetchone()
-                    d = c.execute("SELECT * FROM inventory WHERE facility_id=? AND medicine_id=?", (t["dst"], t["medicine_id"])).fetchone()
-                    if not s or not d or s["qty"] - t["qty"] < s["safety"]: raise HttpErr(422, "Stock has changed; the source can no longer spare this quantity.")
-                    pending_out = c.execute("SELECT COALESCE(SUM(qty),0) FROM transfers WHERE src=? AND medicine_id=? AND status='proposed'", (t["src"], t["medicine_id"])).fetchone()[0]
-                    target = s["rate"] * (s["lead_days"] + TARGET_DAYS) + s["safety"]
-                    if s["qty"] - pending_out < target: raise HttpErr(422, "Pending transfers would take the source below its target stock.")
-                    rows = [dict(x) for x in c.execute(SQL_ROWS)]
-                    pending = [tuple(x) for x in c.execute(
-                        "SELECT src,dst,medicine_id,qty FROM transfers WHERE status='proposed' AND id<>?", (tid,))]
-                    current = analyze(rows, date.today(), pending)
-                    match = next((x for x in current["transfers"]
-                                  if (x["src"], x["dst"], x["medicine"]) == (t["src"], t["dst"], t["medicine_id"])), None)
-                    if not match or t["qty"] > match["qty"]:
-                        raise HttpErr(422, "Transfer is no longer supported by current recommendations.")
-                    c.execute("UPDATE inventory SET qty=qty-? WHERE id=?", (t["qty"], s["id"])); c.execute("UPDATE inventory SET qty=qty+? WHERE id=?", (t["qty"], d["id"]))
-                    c.execute("UPDATE transfers SET status='executed',approved_by=? WHERE id=?", (user["id"], tid))
-                    audit(c, user["id"], "transfer_approved", {"id": tid, "qty": t["qty"], "src": t["src"], "dst": t["dst"]})
-                    c.execute("COMMIT")
-                except BaseException: c.execute("ROLLBACK"); raise
-            VER[0] += 1; return self.send(200, {"id": tid, "status": "executed"})
+        transfer_response = self.transfer_route(m, path, body, user, role, fac)
+        if transfer_response is not None:
+            status, payload = transfer_response
+            return self.send(status, payload)
         raise HttpErr(404, "Not found.")
 
 class RequestTimeoutHTTPServer(ThreadingHTTPServer):

@@ -974,6 +974,20 @@ class Api(unittest.TestCase):
             self.assertEqual(c.execute("SELECT qty FROM inventory WHERE id=?", (self.inv_id(3),)).fetchone()[0], src_before - 445)
             self.assertEqual(c.execute("SELECT qty FROM inventory WHERE id=?", (self.inv_id(1),)).fetchone()[0], 450)
             self.assertEqual(c.execute("SELECT COUNT(*) FROM audit WHERE action='transfer_approved'").fetchone()[0], approvals_before + 1)
+    def test_transfer_list_keeps_response_contract_and_manager_scope(self):
+        admin = self.login("admin"); self.setup_scenario()
+        status, proposal, _ = self.call("POST", "/api/transfers",
+                                        {"src": 3, "dst": 1, "medicine": 1, "qty": 445}, ck=admin)
+        self.assertEqual(status, 201)
+
+        status, rows, _ = self.call("GET", "/api/transfers", ck=admin)
+        self.assertEqual(status, 200)
+        self.assertEqual(set(rows[0]), {"id", "src", "dst", "src_name", "dst_name", "medicine_name", "qty", "status"})
+        self.assertEqual((rows[0]["id"], rows[0]["status"], rows[0]["qty"]), (proposal["id"], "proposed", 445))
+        manager_rows = self.call("GET", "/api/transfers", ck=self.login("manager1"))[1]
+        unrelated_rows = self.call("GET", "/api/transfers", ck=self.login("manager2"))[1]
+        self.assertEqual([row["id"] for row in manager_rows], [proposal["id"]])
+        self.assertEqual(unrelated_rows, [])
     def test_proposed_transfers_share_source_surplus_budget(self):
         ck = self.login("admin"); self.setup_transfer_capacity()
         first, first_body, _ = self.call("POST", "/api/transfers", {"src": 3, "dst": 1, "medicine": 1, "qty": 300}, ck=ck)
