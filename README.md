@@ -134,7 +134,7 @@ The application is deployed using two separate services:
 The Vercel project requires the following environment variable:
 
 ```text
-BACKEND_URL=https://your-backend-domain
+BACKEND_URL=https://crysislysis-production.up.railway.app
 ```
 
 Use the HTTPS origin of the deployed backend, without an API path, credentials, query string or fragment.
