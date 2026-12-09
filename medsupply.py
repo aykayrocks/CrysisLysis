@@ -1,6 +1,6 @@
 """CrysisLysis backend: stockout, expiry, redistribution and procurement engine plus a secure API.
 Standard library only (no third-party dependencies). All data is synthetic."""
-import os, re, io, csv, itertools, sqlite3, json, hashlib, hmac, secrets, time, math, random, threading, queue, contextlib, sys, ipaddress, socket, logging
+import os, re, io, csv, itertools, sqlite3, json, hashlib, hmac, secrets, time, math, random, threading, queue, contextlib, ipaddress, socket, logging
 from collections import defaultdict, deque
 from datetime import date, timedelta
 from http.cookies import SimpleCookie

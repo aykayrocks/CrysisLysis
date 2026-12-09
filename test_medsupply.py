@@ -523,7 +523,6 @@ class Api(unittest.TestCase):
             with ms._DEMO_META_LOCK:
                 ms.SESS[token] = (uid, time.time() - 1, False)
             replacement_ck = ms.new_session(uid).split(";", 1)[0]
-            replacement_token = replacement_ck.split("=", 1)[1]
             with ms._DEMO_META_LOCK:
                 self.assertEqual(ms._DEMO_TOTAL_ENTRIES, 0)
                 self.assertNotIn(token, ms._DEMO_ENTRY_COUNTS)
