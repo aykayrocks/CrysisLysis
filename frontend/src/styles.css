@@ -582,7 +582,7 @@ html[data-sb='collapsed'] .sb-auth-btn {
   margin-bottom: 0.6rem;
   color: var(--fg);
   font-weight: 600;
-  font-size: 1.05rem;
+  font-size: clamp(1.5rem, 3vw, 2rem);
   letter-spacing: -0.015em;
 }
 
@@ -1693,6 +1693,214 @@ th[aria-sort='descending'] .sort-btn::after {
   gap: 1rem;
 }
 
+/* Settings: role-aware account details and low-clutter preference rows. */
+.settings-page {
+  max-width: 86rem;
+}
+
+.settings-overview {
+  display: grid;
+  grid-template-columns: minmax(14rem, 0.75fr) minmax(0, 1.25fr);
+  gap: 2.25rem;
+  padding: 0.5rem 0 1.6rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.settings-identity,
+.settings-section-heading,
+.settings-access-heading {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.85rem;
+}
+
+.settings-identity {
+  align-items: center;
+}
+
+.settings-icon {
+  display: inline-grid;
+  flex: 0 0 2.5rem;
+  width: 2.5rem;
+  height: 2.5rem;
+  place-items: center;
+  color: var(--fg);
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 50%;
+}
+
+.settings-kicker {
+  margin: 0 0 0.2rem;
+  color: var(--mute);
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.settings-identity h2,
+.settings-section-heading h2,
+.settings-security h2,
+.settings-visitor h2 {
+  margin: 0;
+  font-size: 1.08rem;
+  font-weight: 600;
+}
+
+.settings-role {
+  display: inline-block;
+  margin-top: 0.3rem;
+  color: var(--mute);
+  font-size: 0.85rem;
+}
+
+.settings-access {
+  padding-left: 2rem;
+  border-left: 1px solid var(--border);
+}
+
+.settings-access-heading {
+  align-items: center;
+  gap: 0.55rem;
+  margin-bottom: 0.8rem;
+  color: var(--mute);
+}
+
+.settings-access-heading h3 {
+  margin: 0;
+  color: var(--fg);
+  font-size: 0.92rem;
+  font-weight: 600;
+}
+
+.settings-access dl {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.65rem 1rem;
+  margin: 0;
+}
+
+.settings-access dl div {
+  min-width: 0;
+}
+
+.settings-access dt {
+  color: var(--mute);
+  font-size: 0.75rem;
+}
+
+.settings-access dd {
+  margin: 0.15rem 0 0;
+  font-size: 0.86rem;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.settings-access > p,
+.settings-section-heading > div > p:last-child,
+.settings-security > div > p:last-child,
+.settings-visitor p {
+  margin: 0.7rem 0 0;
+  color: var(--mute);
+  font-size: 0.84rem;
+}
+
+.settings-preferences,
+.settings-audit,
+.settings-security {
+  padding-top: 1.55rem;
+}
+
+.settings-preferences {
+  padding-bottom: 0.2rem;
+}
+
+.settings-section-heading {
+  align-items: center;
+  margin-bottom: 0.9rem;
+}
+
+.settings-section-heading > div > p:last-child {
+  margin-top: 0.15rem;
+}
+
+.settings-pref-list {
+  margin-left: 3.35rem;
+}
+
+.settings-pref-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(12rem, 16rem);
+  align-items: center;
+  gap: 1.5rem;
+  padding: 0.8rem 0;
+  border-top: 1px solid var(--border);
+}
+
+.settings-pref-row label {
+  margin: 0;
+  color: var(--fg);
+  font-size: 0.87rem;
+  font-weight: 600;
+}
+
+.settings-pref-row p {
+  margin: 0.15rem 0 0;
+  color: var(--mute);
+  font-size: 0.78rem;
+}
+
+.settings-pref-control select {
+  min-height: 40px;
+}
+
+.settings-security {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1.5rem;
+  border-top: 1px solid var(--border);
+}
+
+.settings-security .btn {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.settings-audit {
+  margin-top: 1.55rem;
+  border-top: 1px solid var(--border);
+}
+
+.settings-audit-table {
+  margin-left: 3.35rem;
+}
+
+.settings-audit-empty {
+  margin: 0 0 0 3.35rem;
+  color: var(--mute);
+  font-size: 0.84rem;
+}
+
+.settings-audit td {
+  overflow-wrap: anywhere;
+}
+
+.settings-visitor {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.9rem;
+  padding: 0.9rem 0 1.35rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.settings-visitor p {
+  margin-top: 0.25rem;
+}
+
 /* Responsive Breakpoints */
 @media (max-width: 70rem) {
   .s3 {
@@ -1767,6 +1975,34 @@ th[aria-sort='descending'] .sort-btn::after {
   }
   .app-footer {
     padding: 1rem;
+  }
+}
+
+@media (max-width: 42rem) {
+  .settings-overview {
+    grid-template-columns: 1fr;
+    gap: 1.2rem;
+  }
+  .settings-access {
+    padding: 1.15rem 0 0;
+    border-top: 1px solid var(--border);
+    border-left: 0;
+  }
+  .settings-access dl {
+    grid-template-columns: 1fr;
+  }
+  .settings-pref-list,
+  .settings-audit-table,
+  .settings-audit-empty {
+    margin-left: 0;
+  }
+  .settings-pref-row {
+    grid-template-columns: 1fr;
+    gap: 0.55rem;
+  }
+  .settings-security {
+    align-items: flex-start;
+    flex-direction: column;
   }
 }
 
