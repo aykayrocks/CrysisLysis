@@ -183,6 +183,16 @@ export interface InventoryResponse {
   has_more: boolean
 }
 
+export interface StockoutEvaluation {
+  tp: number
+  fp: number
+  fn: number
+  tn: number
+  precision: number
+  recall: number
+  f1: number
+}
+
 export interface EvaluationResponse {
   series: number
   alpha: number
@@ -190,14 +200,14 @@ export interface EvaluationResponse {
   rmse: number
   wape_pct: number
   naive_mae: number
-  stockout: {
-    tp: number
-    fp: number
-    fn: number
-    tn: number
-    precision: number
-    recall: number
-    f1: number
+  stockout: StockoutEvaluation
+  operational_8_week_mean?: {
+    label: string
+    window_weeks: number
+    mae: number
+    rmse: number
+    wape_pct: number
+    stockout: StockoutEvaluation
   }
   assumptions: string
 }

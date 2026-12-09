@@ -159,25 +159,37 @@ export default function Reports() {
               </header>
               <dl className="kv-dl">
                 <div className="kv-pair">
-                  <dt>Forecast error (MAE)</dt>
+                  <dt>EWMA forecast error (MAE)</dt>
                   <dd className="num">{evaluation.mae} units / week</dd>
                 </div>
                 <div className="kv-pair">
                   <dt>Last-week baseline</dt>
                   <dd className="num">{evaluation.naive_mae} units / week</dd>
                 </div>
+                {evaluation.operational_8_week_mean && (
+                  <div className="kv-pair">
+                    <dt>{evaluation.operational_8_week_mean.label} MAE</dt>
+                    <dd className="num">{evaluation.operational_8_week_mean.mae} units / week</dd>
+                  </div>
+                )}
                 <div className="kv-pair">
-                  <dt>Stockout precision</dt>
+                  <dt>EWMA stockout precision</dt>
                   <dd className="num">{evaluation.stockout.precision}</dd>
                 </div>
                 <div className="kv-pair">
-                  <dt>Stockout recall</dt>
+                  <dt>EWMA stockout recall</dt>
                   <dd className="num">{evaluation.stockout.recall}</dd>
                 </div>
                 <div className="kv-pair">
-                  <dt>Stockout F1</dt>
+                  <dt>EWMA stockout F1</dt>
                   <dd className="num">{evaluation.stockout.f1}</dd>
                 </div>
+                {evaluation.operational_8_week_mean && (
+                  <div className="kv-pair">
+                    <dt>8-week mean stockout F1</dt>
+                    <dd className="num">{evaluation.operational_8_week_mean.stockout.f1}</dd>
+                  </div>
+                )}
               </dl>
             </section>
           </div>

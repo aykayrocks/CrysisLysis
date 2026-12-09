@@ -23,6 +23,12 @@ class Engine(unittest.TestCase):
     def test_boundary_cover_equals_window(self):   # cover == lead+7 is not yet a risk
         self.assertEqual(ms.analyze([row(1, 1, 170, 10)], TODAY)["risks"], [])
         self.assertEqual(len(ms.analyze([row(1, 1, 169, 10)], TODAY)["risks"]), 1)
+    def test_evaluation_stockout_rule_matches_operational_cover_boundary(self):
+        for stock, expected in ((170, False), (169, True)):
+            operational = bool(ms.analyze([row(1, 1, stock, 10, lead=10)], TODAY)["risks"])
+            evaluated = ms._evaluation_stockout_risk(stock, 70, 10)
+            self.assertEqual(operational, expected)
+            self.assertEqual(evaluated, expected)
     def test_expiry_waste(self):
         d = ms.analyze([row(1, 1, 500, 2, days=30)], TODAY)   # uses 60 of 500 before expiry
         self.assertEqual(d["expiring"][0]["at_risk_of_waste"], 440)
@@ -266,7 +272,17 @@ class Api(unittest.TestCase):
         s, _, h = self.call("POST", "/api/login", {"username": u, "password": PW}); self.assertEqual(s, 200)
         Api._cks[u] = h["Set-Cookie"].split(";")[0]; return Api._cks[u]
     def clear_demo(self, ck):
-        ms._DEMO.pop(ck.split("=", 1)[1], None)
+        token = ck.split("=", 1)[1]
+        with ms._demo_session_lock(token):
+            ms._demo_clear_state(token)
+    def fill_demo_to_limit(self, ck):
+        token = ck.split("=", 1)[1]
+        with ms._demo_session_lock(token):
+            state = ms._demo_get(token)
+            state["inv"].update({f"limit-test-{i}": i for i in range(ms._DEMO_MAX_ENTRIES)})
+    def make_session_sweep_due(self):
+        with ms._SESSION_SWEEP_LOCK:
+            ms._last_session_sweep = time.monotonic() - ms._SESSION_SWEEP_INTERVAL - 1
     def setup_scenario(self):
         with ms.conn() as c:
             c.execute("UPDATE medicines SET lead_days=10 WHERE id=1")
@@ -386,21 +402,341 @@ class Api(unittest.TestCase):
         scoped = ms.scope(ms.recs(), 1)
         self.assertEqual(state["summary"]["at_risk"], len(scoped["risks"]))
         self.assertEqual(state["summary"]["expiring"], len(scoped["expiring"]))
-    def test_s31_researcher_cannot_mutate_demo_state(self):
+    def test_s31_researcher_can_use_session_demo_sandbox(self):
         self.setup_scenario()
-        ck = self.login("researcher"); tok = ck.split("=", 1)[1]
+        ck = self.login("researcher"); self.clear_demo(ck)
         own_id = self.inv_id(1)
-        ms._DEMO[tok] = {"inv": {str(own_id): 12}, "transfers": [], "procurement": {}, "next_id": 1}
-        before = json.dumps(ms._DEMO[tok], sort_keys=True)
-        requests = [
-            ("POST", "/api/demo/reset", {}),
-            ("POST", f"/api/demo/inventory/{own_id}", {"qty": 20}),
-            ("POST", "/api/demo/transfers", {"src": 3, "dst": 1, "medicine": 1, "qty": 1}),
-            ("POST", "/api/demo/procurement", {"facility": 1, "medicine": 1, "status": "approved"}),
-        ]
-        for method, path, body in requests:
-            self.assertEqual(self.call(method, path, body, ck=ck)[0], 403, path)
-        self.assertEqual(json.dumps(ms._DEMO[tok], sort_keys=True), before)
+        with ms.conn() as c:
+            inventory_before = [tuple(x) for x in c.execute("SELECT id,qty FROM inventory ORDER BY id")]
+            transfers_before = [tuple(x) for x in c.execute("SELECT id,src,dst,medicine_id,qty,status FROM transfers ORDER BY id")]
+            audit_before = [tuple(x) for x in c.execute("SELECT id,ts,user_id,action,detail FROM audit ORDER BY id")]
+
+        status, proposal, _ = self.call("POST", "/api/demo/transfers",
+                                        {"src": 3, "dst": 1, "medicine": 1, "qty": 1}, ck=ck)
+        self.assertEqual(status, 201)
+        self.assertEqual(self.call("POST", f"/api/demo/transfers/{proposal['id']}/approve", {}, ck=ck)[0], 200)
+        self.assertEqual(self.call("POST", f"/api/demo/inventory/{own_id}", {"qty": 20}, ck=ck)[0], 200)
+        self.assertEqual(self.call("POST", "/api/demo/procurement",
+                                   {"facility": 1, "medicine": 1, "status": "approved"}, ck=ck)[0], 200)
+        state = self.call("GET", "/api/demo", ck=ck)[1]
+        self.assertEqual(state["inv_overrides"][str(own_id)], 20)
+        self.assertEqual(state["transfers"][0]["status"], "executed")
+        self.assertEqual(state["procurement"], {"1-1": "approved"})
+
+        self.assertEqual(self.call("PATCH", f"/api/inventory/{own_id}", {"qty": 99}, ck=ck)[0], 403)
+        self.assertEqual(self.call("POST", "/api/transfers",
+                                   {"src": 3, "dst": 1, "medicine": 1, "qty": 1}, ck=ck)[0], 403)
+        self.assertEqual(self.call("GET", "/api/audit", ck=ck)[0], 403)
+        with ms.conn() as c:
+            self.assertEqual([tuple(x) for x in c.execute("SELECT id,qty FROM inventory ORDER BY id")], inventory_before)
+            self.assertEqual([tuple(x) for x in c.execute("SELECT id,src,dst,medicine_id,qty,status FROM transfers ORDER BY id")], transfers_before)
+            self.assertEqual([tuple(x) for x in c.execute("SELECT id,ts,user_id,action,detail FROM audit ORDER BY id")], audit_before)
+        self.clear_demo(ck)
+    def test_s40_researcher_demo_state_is_session_scoped(self):
+        self.setup_scenario()
+        ck = self.login("researcher"); self.clear_demo(ck)
+        token = ck.split("=", 1)[1]
+        other_ck = ms.new_session(ms.SESS[token][0]).split(";", 1)[0]
+        other_token = other_ck.split("=", 1)[1]
+        own_id = self.inv_id(1)
+        try:
+            self.assertEqual(self.call("POST", f"/api/demo/inventory/{own_id}", {"qty": 17}, ck=ck)[0], 200)
+            first = self.call("GET", "/api/demo", ck=ck)[1]
+            second = self.call("GET", "/api/demo", ck=other_ck)[1]
+            self.assertEqual(first["inv_overrides"], {str(own_id): 17})
+            self.assertFalse(second["active"])
+            self.assertEqual(second["inv_overrides"], {})
+            self.assertEqual(second["transfers"], [])
+            self.assertEqual(second["procurement"], {})
+        finally:
+            self.clear_demo(ck); ms._expire_session(other_token)
+    def test_s41_researcher_demo_state_has_a_per_session_bound(self):
+        self.setup_scenario()
+        ck = self.login("researcher"); self.clear_demo(ck)
+        first_id, second_id = self.inv_id(1), self.inv_id(2)
+        with patch.object(ms, "_DEMO_MAX_ENTRIES", 1):
+            self.assertEqual(self.call("POST", f"/api/demo/inventory/{first_id}", {"qty": 17}, ck=ck)[0], 200)
+            self.assertEqual(self.call("POST", f"/api/demo/inventory/{second_id}", {"qty": 18}, ck=ck)[0], 409)
+            state = self.call("GET", "/api/demo", ck=ck)[1]
+        self.assertEqual(state["inv_overrides"], {str(first_id): 17})
+        self.clear_demo(ck)
+    def test_s52_manager_demo_state_obeys_per_session_limit(self):
+        self.setup_scenario()
+        ck = self.login("manager1"); self.clear_demo(ck)
+        token = ck.split("=", 1)[1]
+        own_id = self.inv_id(1)
+        try:
+            self.fill_demo_to_limit(ck)
+            status, body, _ = self.call("POST", f"/api/demo/inventory/{own_id}", {"qty": 17}, ck=ck)
+            self.assertEqual(status, 409)
+            self.assertEqual(body["error"], "Demo session limit reached. Reset the simulation to continue.")
+            with ms._demo_session_lock(token):
+                state = ms._demo_get(token)
+                self.assertEqual(ms._demo_entry_count(state), ms._DEMO_MAX_ENTRIES)
+                self.assertNotIn(str(own_id), state["inv"])
+                self.assertNotIn(token, ms._DEMO_ENTRY_COUNTS)
+        finally:
+            self.clear_demo(ck)
+    def test_s53_admin_demo_state_obeys_per_session_limit(self):
+        self.setup_scenario()
+        ck = self.login("admin"); self.clear_demo(ck)
+        token = ck.split("=", 1)[1]
+        any_id = self.inv_id(1)
+        try:
+            self.fill_demo_to_limit(ck)
+            status, body, _ = self.call("POST", f"/api/demo/inventory/{any_id}", {"qty": 17}, ck=ck)
+            self.assertEqual(status, 409)
+            self.assertEqual(body["error"], "Demo session limit reached. Reset the simulation to continue.")
+            with ms._demo_session_lock(token):
+                state = ms._demo_get(token)
+                self.assertEqual(ms._demo_entry_count(state), ms._DEMO_MAX_ENTRIES)
+                self.assertNotIn(str(any_id), state["inv"])
+                self.assertNotIn(token, ms._DEMO_ENTRY_COUNTS)
+        finally:
+            self.clear_demo(ck)
+    def test_s45_researcher_and_visitor_demo_aggregate_limit_spans_sessions(self):
+        self.setup_scenario()
+        ck = self.login("researcher"); self.clear_demo(ck)
+        token = ck.split("=", 1)[1]
+        with ms._DEMO_META_LOCK: uid = ms.SESS[token][0]
+        other_ck = ms.new_session(uid, visitor=True).split(";", 1)[0]
+        other_token = other_ck.split("=", 1)[1]
+        try:
+            with patch.object(ms, "_DEMO_MAX_TOTAL_ENTRIES", 1):
+                self.assertEqual(self.call("POST", f"/api/demo/inventory/{self.inv_id(1)}",
+                                           {"qty": 17}, ck=ck)[0], 200)
+                self.assertEqual(self.call("POST", f"/api/demo/inventory/{self.inv_id(2)}",
+                                           {"qty": 18}, ck=other_ck)[0], 409)
+                self.assertEqual(self.call("GET", "/api/demo", ck=other_ck)[1]["inv_overrides"], {})
+                with ms._DEMO_META_LOCK: self.assertEqual(ms._DEMO_TOTAL_ENTRIES, 1)
+        finally:
+            self.clear_demo(ck); ms._expire_session(other_token)
+    def test_s46_expired_session_cleanup_releases_demo_capacity_and_lock(self):
+        self.setup_scenario()
+        login_ck = self.login("researcher"); self.clear_demo(login_ck)
+        with ms._DEMO_META_LOCK: uid = ms.SESS[login_ck.split("=", 1)[1]][0]
+        ck = ms.new_session(uid).split(";", 1)[0]
+        token = ck.split("=", 1)[1]
+        first_id, second_id = self.inv_id(1), self.inv_id(2)
+        with patch.object(ms, "_DEMO_MAX_TOTAL_ENTRIES", 1):
+            self.assertEqual(self.call("POST", f"/api/demo/inventory/{first_id}", {"qty": 17}, ck=ck)[0], 200)
+            with ms._DEMO_META_LOCK:
+                ms.SESS[token] = (uid, time.time() - 1, False)
+            replacement_ck = ms.new_session(uid).split(";", 1)[0]
+            replacement_token = replacement_ck.split("=", 1)[1]
+            with ms._DEMO_META_LOCK:
+                self.assertEqual(ms._DEMO_TOTAL_ENTRIES, 0)
+                self.assertNotIn(token, ms._DEMO_ENTRY_COUNTS)
+                self.assertNotIn(token, ms._DEMO_SESSION_LOCKS)
+            self.assertEqual(self.call("POST", f"/api/demo/inventory/{second_id}",
+                                       {"qty": 18}, ck=replacement_ck)[0], 200)
+            self.clear_demo(replacement_ck)
+    def test_s50_opportunistic_sweep_reclaims_expired_capacity_without_new_session(self):
+        self.setup_scenario()
+        active_ck = self.login("researcher"); self.clear_demo(active_ck)
+        active_token = active_ck.split("=", 1)[1]
+        with ms._DEMO_META_LOCK: uid = ms.SESS[active_token][0]
+        expired_ck = ms.new_session(uid).split(";", 1)[0]
+        expired_token = expired_ck.split("=", 1)[1]
+        replacement_ck = ms.new_session(uid).split(";", 1)[0]
+        replacement_token = replacement_ck.split("=", 1)[1]
+        active_id, expired_id, replacement_id = (self.inv_id(f) for f in (1, 2, 3))
+        try:
+            with patch.object(ms, "_DEMO_MAX_TOTAL_ENTRIES", 2):
+                self.assertEqual(self.call("POST", f"/api/demo/inventory/{active_id}",
+                                           {"qty": 11}, ck=active_ck)[0], 200)
+                self.assertEqual(self.call("POST", f"/api/demo/inventory/{expired_id}",
+                                           {"qty": 22}, ck=expired_ck)[0], 200)
+                with ms._DEMO_META_LOCK:
+                    ms.SESS[expired_token] = (uid, time.time() - 1, False)
+                self.make_session_sweep_due()
+                self.assertEqual(self.call("POST", f"/api/demo/inventory/{replacement_id}",
+                                           {"qty": 33}, ck=replacement_ck)[0], 200)
+                with ms._DEMO_META_LOCK:
+                    self.assertIn(active_token, ms.SESS)
+                    self.assertIn(replacement_token, ms.SESS)
+                    self.assertNotIn(expired_token, ms.SESS)
+                    self.assertNotIn(expired_token, ms._DEMO)
+                    self.assertNotIn(expired_token, ms._DEMO_ENTRY_COUNTS)
+                    self.assertNotIn(expired_token, ms._DEMO_SESSION_LOCKS)
+                    self.assertEqual(ms._DEMO_TOTAL_ENTRIES, 2)
+                self.assertEqual(self.call("GET", "/api/demo", ck=active_ck)[1]["inv_overrides"],
+                                 {str(active_id): 11})
+                self.assertEqual(self.call("GET", "/api/demo", ck=replacement_ck)[1]["inv_overrides"],
+                                 {str(replacement_id): 33})
+        finally:
+            self.clear_demo(active_ck)
+            ms._expire_session(expired_token)
+            ms._expire_session(replacement_token)
+    def test_s51_concurrent_requests_sweep_expired_sessions_safely(self):
+        active_ck = self.login("researcher")
+        active_token = active_ck.split("=", 1)[1]
+        with ms._DEMO_META_LOCK:
+            uid = ms.SESS[active_token][0]
+            baseline_total = ms._DEMO_TOTAL_ENTRIES
+        expired_tokens = []
+        try:
+            for index in range(4):
+                token = ms.new_session(uid).split(";", 1)[0].split("=", 1)[1]
+                expired_tokens.append(token)
+                with ms._demo_session_lock(token):
+                    state = ms._demo_get(token)
+                    ms._demo_mutate(token, state, "researcher", 1,
+                                    lambda i=index: state["inv"].__setitem__(str(i), i))
+            with ms._DEMO_META_LOCK:
+                for token in expired_tokens:
+                    ms.SESS[token] = (uid, time.time() - 1, False)
+            self.make_session_sweep_due()
+            barrier = threading.Barrier(8)
+            def trigger_sweep(_):
+                barrier.wait()
+                return self.call("GET", "/api/me", ck=active_ck)[0]
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                statuses = list(pool.map(trigger_sweep, range(8)))
+            self.assertEqual(statuses, [200] * 8)
+            with ms._DEMO_META_LOCK:
+                self.assertIn(active_token, ms.SESS)
+                self.assertEqual(ms._DEMO_TOTAL_ENTRIES, baseline_total)
+                for token in expired_tokens:
+                    self.assertNotIn(token, ms.SESS)
+                    self.assertNotIn(token, ms._DEMO)
+                    self.assertNotIn(token, ms._DEMO_ENTRY_COUNTS)
+                    self.assertNotIn(token, ms._DEMO_SESSION_LOCKS)
+        finally:
+            for token in expired_tokens:
+                ms._expire_session(token)
+    def test_s47_concurrent_demo_mutations_respect_both_capacity_limits(self):
+        ck = self.login("researcher"); self.clear_demo(ck)
+        token = ck.split("=", 1)[1]
+        with ms._DEMO_META_LOCK: uid = ms.SESS[token][0]
+        other_ck = ms.new_session(uid).split(";", 1)[0]
+        other_token = other_ck.split("=", 1)[1]
+
+        def mutate(session_token, key, barrier):
+            barrier.wait()
+            try:
+                with ms._demo_session_lock(session_token):
+                    state = ms._demo_get(session_token)
+                    ms._demo_mutate(session_token, state, "researcher", 1,
+                                    lambda: state["inv"].__setitem__(key, 1))
+                return 200
+            except ms.HttpErr as error:
+                return error.code
+
+        try:
+            with patch.object(ms, "_DEMO_MAX_ENTRIES", 1), patch.object(ms, "_DEMO_MAX_TOTAL_ENTRIES", 1):
+                barrier = threading.Barrier(2)
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    results = list(pool.map(lambda item: mutate(item[0], item[1], barrier),
+                                            ((token, "per-session-a"), (other_token, "per-session-b"))))
+                self.assertCountEqual(results, [200, 409])
+                with ms._DEMO_META_LOCK: self.assertEqual(ms._DEMO_TOTAL_ENTRIES, 1)
+
+            self.clear_demo(ck)
+            self.clear_demo(other_ck)
+            with patch.object(ms, "_DEMO_MAX_ENTRIES", 1), patch.object(ms, "_DEMO_MAX_TOTAL_ENTRIES", 10):
+                barrier = threading.Barrier(2)
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    results = list(pool.map(lambda key: mutate(token, key, barrier),
+                                            ("per-session-a", "per-session-b")))
+                self.assertCountEqual(results, [200, 409])
+                with ms._DEMO_META_LOCK: self.assertEqual(ms._DEMO_TOTAL_ENTRIES, 1)
+        finally:
+            self.clear_demo(ck); ms._expire_session(other_token)
+    def test_s48_concurrent_demo_transfer_proposals_get_unique_ids(self):
+        self.setup_transfer_capacity()
+        ck = self.login("researcher"); self.clear_demo(ck)
+        barrier = threading.Barrier(2)
+        proposals = ((3, 1, 1, 1), (3, 2, 1, 1))
+        def propose(values):
+            barrier.wait()
+            return self.call("POST", "/api/demo/transfers",
+                             dict(zip(("src", "dst", "medicine", "qty"), values)), ck=ck)
+        try:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                responses = list(pool.map(propose, proposals))
+            self.assertEqual([status for status, _, _ in responses], [201, 201])
+            self.assertEqual(len({body["id"] for _, body, _ in responses}), 2)
+        finally:
+            self.clear_demo(ck)
+    def test_s49_concurrent_demo_approval_applies_transfer_once(self):
+        self.setup_scenario()
+        ck = self.login("researcher"); self.clear_demo(ck)
+        source_id, destination_id = self.inv_id(3), self.inv_id(1)
+        with ms.conn() as c:
+            inventory_before = [tuple(x) for x in c.execute("SELECT id,qty FROM inventory ORDER BY id")]
+            transfers_before = [tuple(x) for x in c.execute("SELECT id,src,dst,medicine_id,qty,status FROM transfers ORDER BY id")]
+            audit_before = [tuple(x) for x in c.execute("SELECT id,ts,user_id,action,detail FROM audit ORDER BY id")]
+            source_qty = c.execute("SELECT qty FROM inventory WHERE id=?", (source_id,)).fetchone()[0]
+            destination_qty = c.execute("SELECT qty FROM inventory WHERE id=?", (destination_id,)).fetchone()[0]
+        status, proposal, _ = self.call("POST", "/api/demo/transfers",
+                                        {"src": 3, "dst": 1, "medicine": 1, "qty": 1}, ck=ck)
+        self.assertEqual(status, 201)
+        barrier = threading.Barrier(2)
+        def approve():
+            barrier.wait()
+            return self.call("POST", f"/api/demo/transfers/{proposal['id']}/approve", {}, ck=ck)[0]
+        try:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                statuses = list(pool.map(lambda _: approve(), range(2)))
+            self.assertCountEqual(statuses, [200, 409])
+            state = self.call("GET", "/api/demo", ck=ck)[1]
+            self.assertEqual(state["inv_overrides"][str(source_id)], source_qty - 1)
+            self.assertEqual(state["inv_overrides"][str(destination_id)], destination_qty + 1)
+            self.assertEqual(state["transfers"][0]["status"], "executed")
+            with ms.conn() as c:
+                self.assertEqual([tuple(x) for x in c.execute("SELECT id,qty FROM inventory ORDER BY id")], inventory_before)
+                self.assertEqual([tuple(x) for x in c.execute("SELECT id,src,dst,medicine_id,qty,status FROM transfers ORDER BY id")], transfers_before)
+                self.assertEqual([tuple(x) for x in c.execute("SELECT id,ts,user_id,action,detail FROM audit ORDER BY id")], audit_before)
+        finally:
+            self.clear_demo(ck)
+    def test_s42_anonymous_visitor_can_use_demo_sandbox(self):
+        self.setup_scenario()
+        own_id = self.inv_id(1)
+        with patch.object(ms, "ACCESS", "readonly"):
+            status, body, headers = self.call("GET", "/api/session")
+            self.assertEqual((status, body["role"], body["visitor"]), (200, "researcher", True))
+            ck = headers["Set-Cookie"].split(";", 1)[0]
+            self.assertEqual(self.call("POST", f"/api/demo/inventory/{own_id}", {"qty": 17}, ck=ck)[0], 200)
+            state = self.call("GET", "/api/demo", ck=ck)[1]
+        self.assertEqual(state["inv_overrides"], {str(own_id): 17})
+        self.clear_demo(ck)
+    def test_s43_unexpected_errors_are_logged_without_leaking_to_client(self):
+        ck = self.login("admin")
+        token = ck.split("=", 1)[1]
+        with self.assertLogs(level="ERROR") as logged:
+            with patch.object(ms.H, "dispatch", side_effect=RuntimeError("internal failure")):
+                status, body, _ = self.call("GET", "/api/me", ck=ck)
+        self.assertEqual(status, 500)
+        self.assertEqual(body, {"error": "Something went wrong. Please try again."})
+        trace = "\n".join(logged.output)
+        self.assertIn("Traceback (most recent call last)", trace)
+        self.assertIn("RuntimeError: internal failure", trace)
+        self.assertNotIn(token, trace)
+    def test_s44_session_cleanup_uses_a_stable_snapshot(self):
+        now = time.time()
+        class ConcurrentSessions(dict):
+            def items(self):
+                current = dict.items(self)
+                def iter_items():
+                    for index, item in enumerate(current):
+                        yield item
+                        if index == 0: self["concurrent"] = (2, now + 3600, False)
+                return iter_items()
+            def copy(self):
+                snapshot = dict.copy(self)
+                self["concurrent"] = (2, now + 3600, False)
+                return snapshot
+        sessions = ConcurrentSessions({
+            "expired-1": (1, now - 1, False),
+            "expired-2": (1, now - 1, False),
+        })
+        with patch.object(ms, "SESS", sessions), patch.object(ms, "_DEMO", {}):
+            cookie = ms.new_session(3)
+        self.assertNotIn("expired-1", sessions)
+        self.assertNotIn("expired-2", sessions)
+        self.assertIn("concurrent", sessions)
+        self.assertIn(cookie.split(";", 1)[0].split("=", 1)[1], sessions)
     def test_s32_admin_retains_global_demo_access(self):
         self.setup_scenario()
         ck = self.login("admin"); self.clear_demo(ck)
@@ -724,6 +1060,37 @@ class Api(unittest.TestCase):
         self.assertTrue(self.call("GET", "/api/recommendations", ck=ck)[1]["summary"]["simulated"])
         mgr = self.call("GET", "/api/recommendations?section=risks&facility=1", ck=self.login("manager2"))[1]
         self.assertTrue(all(x["facility"] == 2 for x in mgr["items"]))   # a manager cannot widen scope
+    def test_recommendation_cache_invalidates_on_date_change(self):
+        self.setup_scenario()
+        with ms._lock: ms._cache.update(v=-1, date=None, d=None)
+        ms.recs(record_generation=False)
+        first_date = ms._cache["date"]
+        next_date = first_date + timedelta(days=1)
+        computes = ms.STATS["computes"]
+        with patch.object(ms, "date") as mocked_date:
+            mocked_date.today.return_value = next_date
+            mocked_date.fromisoformat.side_effect = date.fromisoformat
+            ms.recs(record_generation=False)
+        self.assertEqual(ms._cache["date"], next_date)
+        self.assertEqual(ms.STATS["computes"], computes + 1)
+    def test_recommendation_cache_is_not_current_after_concurrent_mutation(self):
+        self.setup_scenario()
+        inventory_id = self.inv_id(1)
+        with ms._lock: ms._cache.update(v=-1, date=None, d=None)
+        version = ms.VER[0]
+        analyze = ms.analyze
+        def mutate_after_calculation(rows, today, proposed=()):
+            result = analyze(rows, today, proposed)
+            with ms.conn() as c: c.execute("UPDATE inventory SET qty=qty+1 WHERE id=?", (inventory_id,))
+            ms.VER[0] += 1
+            return result
+        with patch.object(ms, "analyze", side_effect=mutate_after_calculation):
+            result = ms.recs(record_generation=False)
+        self.assertTrue(result["risks"] is not None)
+        self.assertEqual(ms.VER[0], version + 1)
+        self.assertNotEqual(ms._cache["v"], ms.VER[0])
+        ms.recs(record_generation=False)
+        self.assertEqual(ms._cache["v"], ms.VER[0])
     def test_i04_worked_example_from_problem_statement(self):
         self.assertEqual(self.call("GET", "/api/example", ck=self.login("admin"))[0], 200)
         e = self.call("GET", "/api/example", ck=self.login("researcher"))[1]
@@ -736,5 +1103,31 @@ class Api(unittest.TestCase):
     def test_i02_evaluation(self):
         e = self.call("GET", "/api/evaluation", ck=self.login("researcher"))[1]
         self.assertGreater(e["series"], 5); self.assertGreaterEqual(e["stockout"]["f1"], 0); self.assertGreater(e["mae"], 0)
+        self.assertIn("operational_8_week_mean", e)
+        self.assertEqual(e["operational_8_week_mean"]["label"],
+                         "Operational 8-week historical mean (statistical baseline)")
+        for key in ("alpha", "mae", "rmse", "wape_pct", "naive_mae", "stockout"):
+            self.assertIn(key, e)
+        self.assertEqual(e, self.call("GET", "/api/evaluation", ck=self.login("researcher"))[1])
+        status, report, _ = self.call("GET", "/api/report?kind=evaluation", ck=self.login("admin"))
+        self.assertEqual(status, 200)
+        self.assertIn(b"operational_8_week_mean_mae", report)
+        self.assertIn(b"operational_8_week_mean_stockout_f1", report)
+    def test_evaluation_operational_mean_uses_prior_eight_weeks_and_is_deterministic(self):
+        result = ms.evaluate()
+        baseline = result["operational_8_week_mean"]
+        self.assertEqual(baseline["window_weeks"], 8)
+        with ms.conn() as c:
+            data = defaultdict(list)
+            for f, m, w, q in c.execute("""SELECT k.facility_id,k.medicine_id,k.week,k.qty FROM consumption k JOIN inventory i
+                  ON i.facility_id=k.facility_id AND i.medicine_id=k.medicine_id
+                  WHERE i.id%13=0 ORDER BY 1,2,3"""):
+                data[(f, m)].append(q)
+        series = [values for values in data.values() if len(values) == 104]
+        errors = [sum(values[week - 8:week]) / 8 - values[week]
+                  for values in series for week in range(91, 104)]
+        expected_mae = round(sum(map(abs, errors)) / len(errors), 2)
+        self.assertEqual(baseline["mae"], expected_mae)
+        self.assertEqual(result, ms.evaluate())
 
 if __name__ == "__main__": unittest.main(verbosity=2)

@@ -1,6 +1,6 @@
 """CrysisLysis backend: stockout, expiry, redistribution and procurement engine plus a secure API.
 Standard library only (no third-party dependencies). All data is synthetic."""
-import os, re, io, csv, itertools, sqlite3, json, hashlib, hmac, secrets, time, math, random, threading, queue, contextlib, sys, ipaddress, socket
+import os, re, io, csv, itertools, sqlite3, json, hashlib, hmac, secrets, time, math, random, threading, queue, contextlib, sys, ipaddress, socket, logging
 from collections import defaultdict, deque
 from datetime import date, timedelta
 from http.cookies import SimpleCookie
@@ -218,19 +218,26 @@ def csv_bytes(rows, cols):
 
 SQL_ROWS = """SELECT i.facility_id f,f.name fn,i.medicine_id m,md.name mn,i.qty,i.expiry,i.safety,i.rate,md.lead_days lead,f.x,f.y
               FROM inventory i JOIN facilities f ON f.id=i.facility_id JOIN medicines md ON md.id=i.medicine_id"""
-VER, _cache, STATS, _lock = [0], {"v": -1, "d": None}, dict(hits=0, computes=0, last_ms=0.0, ai_calls=0, ai_cost_usd=0.0), threading.Lock()
+VER, _cache, STATS, _lock = [0], {"v": -1, "date": None, "d": None}, dict(hits=0, computes=0, last_ms=0.0, ai_calls=0, ai_cost_usd=0.0), threading.Lock()
 
-def recs():
-    """Cached recommendations; recomputed only when inventory or pending transfers change (VER bump)."""
+def recs(record_generation=True):
+    """Cache recommendations until inventory, pending transfers, or the current date changes."""
     with _lock:
-        if _cache["v"] == VER[0]: STATS["hits"] += 1; return _cache["d"]
+        version, today = VER[0], date.today()
+        if _cache["v"] == version and _cache["date"] == today: STATS["hits"] += 1; return _cache["d"]
         t = time.perf_counter()
         with conn() as c:
-            rows = [dict(x) for x in c.execute(SQL_ROWS)]
-            prop = [tuple(x) for x in c.execute("SELECT src,dst,medicine_id,qty FROM transfers WHERE status='proposed'")]
-            d = analyze(rows, date.today(), prop)
-            audit(c, None, "recommendations_generated", {k: len(v) for k, v in d.items()})
-        _cache.update(v=VER[0], d=d); STATS["computes"] += 1; STATS["last_ms"] = round((time.perf_counter() - t) * 1000, 1)
+            c.execute("BEGIN")
+            try:
+                rows = [dict(x) for x in c.execute(SQL_ROWS)]
+                prop = [tuple(x) for x in c.execute("SELECT src,dst,medicine_id,qty FROM transfers WHERE status='proposed'")]
+                c.execute("COMMIT")
+            finally:
+                if c.in_transaction: c.execute("ROLLBACK")
+            d = analyze(rows, today, prop)
+            if record_generation: audit(c, None, "recommendations_generated", {k: len(v) for k, v in d.items()})
+        if VER[0] == version and date.today() == today: _cache.update(v=version, date=today, d=d)
+        STATS["computes"] += 1; STATS["last_ms"] = round((time.perf_counter() - t) * 1000, 1)
         return d
 
 # ---------- forecast evaluation on a chronological hold-out ----------
@@ -239,38 +246,86 @@ def _ewma(s, a):
     for v in s[1:]: out.append(lvl); lvl = a * v + (1 - a) * lvl
     return out, lvl
 
+def _evaluation_stockout_risk(stock, weekly_rate, lead_days):
+    daily_rate = weekly_rate / 7
+    cover = stock / daily_rate if daily_rate > 0 else math.inf
+    return cover < lead_days + HORIZON
+
 def evaluate(step=13):
-    """Train weeks 0-77, validation 78-90 (selects alpha), test 91-103. Uses every `step`-th inventory row."""
+    """Compare EWMA and the operational 8-week mean on a sampled, synthetic 104-week holdout.
+
+    EWMA trains on weeks 0-77, selects alpha on 78-90, and tests on 91-103.
+    The statistical baseline predicts each test week from the preceding 8 full weeks.
+    Stockout evaluation simulates 3.5 weeks of 8-week-mean stock and applies the
+    operational cover < lead_days + 7 rule; weekly actuals are prorated uniformly
+    for partial lead-time horizons.
+    """
     with conn() as c:
         data = defaultdict(list)
-        for f, m, w, q in c.execute("""SELECT k.facility_id,k.medicine_id,k.week,k.qty FROM consumption k JOIN inventory i
-              ON i.facility_id=k.facility_id AND i.medicine_id=k.medicine_id WHERE i.id%?=0 ORDER BY 1,2,3""", (step,)):
+        lead_days = {}
+        for f, m, lead, w, q in c.execute("""SELECT k.facility_id,k.medicine_id,md.lead_days,k.week,k.qty FROM consumption k JOIN inventory i
+              ON i.facility_id=k.facility_id AND i.medicine_id=k.medicine_id JOIN medicines md ON md.id=k.medicine_id
+              WHERE i.id%?=0 ORDER BY 1,2,4""", (step,)):
             data[(f, m)].append(q)
-    series = [s for s in data.values() if len(s) == 104]
+            lead_days[(f, m)] = lead
+    series = [(s, lead_days[key]) for key, s in data.items() if len(s) == 104]
     def errs(a, lo, hi):
         e, act = [], []
-        for s in series:
+        for s, _ in series:
             p, _ = _ewma(s, a); e += [p[w] - s[w] for w in range(lo, hi)]; act += s[lo:hi]
         return e, act
     best = min((.1, .2, .4, .6), key=lambda a: sum(map(abs, errs(a, 78, 91)[0])))
     e, act = errs(best, 91, 104); n = len(e)
-    naive = sum(abs(s[w - 1] - s[w]) for s in series for w in range(91, 104)) / n
-    tp = fp = fn = tn = 0
-    for s in series:
-        _, lvl = _ewma(s[:91], best); stock = 3.5 * sum(s[83:91]) / 8
-        pred, true = 4 * lvl > stock, sum(s[91:95]) > stock
-        tp += pred and true; fp += pred and not true; fn += true and not pred; tn += not pred and not true
-    pr = tp / (tp + fp) if tp + fp else 0.0; rc = tp / (tp + fn) if tp + fn else 0.0
+    naive = sum(abs(s[w - 1] - s[w]) for s, _ in series for w in range(91, 104)) / n
+    baseline_errors = [sum(s[w - 8:w]) / 8 - s[w] for s, _ in series for w in range(91, 104)]
+    baseline_actual = [s[w] for s, _ in series for w in range(91, 104)]
+
+    def stockout_scores(rate_for):
+        tp = fp = fn = tn = 0
+        for s, lead in series:
+            mean = sum(s[83:91]) / 8
+            stock = 3.5 * mean
+            horizon_days = lead + HORIZON
+            full_weeks, remaining_days = divmod(horizon_days, 7)
+            future_end = 91 + full_weeks + (1 if remaining_days else 0)
+            if future_end > len(s): continue
+            actual_demand = sum(s[91:91 + full_weeks])
+            if remaining_days: actual_demand += s[91 + full_weeks] * remaining_days / 7
+            pred = _evaluation_stockout_risk(stock, rate_for(s, mean), lead)
+            true = actual_demand > stock
+            tp += pred and true; fp += pred and not true; fn += true and not pred; tn += not pred and not true
+        pr = tp / (tp + fp) if tp + fp else 0.0
+        rc = tp / (tp + fn) if tp + fn else 0.0
+        return dict(tp=tp, fp=fp, fn=fn, tn=tn, precision=round(pr, 3), recall=round(rc, 3),
+                    f1=round(2 * pr * rc / (pr + rc), 3) if pr + rc else 0.0)
+
+    stockout = stockout_scores(lambda s, mean: _ewma(s[:91], best)[1])
+    baseline_stockout = stockout_scores(lambda s, mean: mean)
     return dict(series=len(series), alpha=best, mae=round(sum(map(abs, e)) / n, 2), rmse=round(math.sqrt(sum(x * x for x in e) / n), 2),
-                wape_pct=round(100 * sum(map(abs, e)) / max(1, sum(act)), 1), naive_mae=round(naive, 2),
-                stockout=dict(tp=tp, fp=fp, fn=fn, tn=tn, precision=round(pr, 3), recall=round(rc, 3), f1=round(2 * pr * rc / (pr + rc), 3) if pr + rc else 0.0),
-                assumptions="Simulated stock = 3.5 weeks of mean demand at week 91; a positive is 4-week demand exceeding that stock. Synthetic data only.")
+                wape_pct=round(100 * sum(map(abs, e)) / max(1, sum(act)), 1), naive_mae=round(naive, 2), stockout=stockout,
+                operational_8_week_mean=dict(
+                    label="Operational 8-week historical mean (statistical baseline)", window_weeks=8,
+                    mae=round(sum(map(abs, baseline_errors)) / n, 2),
+                    rmse=round(math.sqrt(sum(x * x for x in baseline_errors) / n), 2),
+                    wape_pct=round(100 * sum(map(abs, baseline_errors)) / max(1, sum(baseline_actual)), 1),
+                    stockout=baseline_stockout),
+                assumptions=("EWMA uses training weeks 0-77, validation weeks 78-90 to select alpha from 0.1, 0.2, 0.4, and 0.6, "
+                    "and test weeks 91-103. The statistical baseline predicts each test week with the mean of the prior 8 complete weeks. "
+                    "Stockout tests simulate 3.5 weeks of that 8-week mean as stock and apply cover < lead_days + 7 to each method. "
+                    "Observed demand over the lead-time-plus-7-day horizon is estimated from weekly totals, prorating a partial final week uniformly. "
+                    "The evaluation samples every 13th inventory row from 104 weeks of synthetic data; results may not generalize to real demand." ))
 
 # ---------- HTTP layer ----------
 class HttpErr(Exception):
     def __init__(s, code, msg): s.code, s.msg = code, msg
 
 SESS, _hits, _hl, _DEMO = {}, defaultdict(list), threading.Lock(), {}
+_DEMO_META_LOCK = threading.Lock()
+_DEMO_SESSION_LOCKS, _DEMO_ENTRY_COUNTS = {}, {}
+_DEMO_TOTAL_ENTRIES = 0
+_SESSION_SWEEP_INTERVAL = 60
+_SESSION_SWEEP_LOCK = threading.Lock()
+_last_session_sweep = 0.0
 _HITS_PRUNE_INTERVAL, _HITS_MAX_AGE = 300, 3600
 _HITS_PRUNE_BATCH, _HITS_MAX_KEYS = 256, 10000
 _HITS_OVERFLOW_LIMIT = 5
@@ -351,19 +406,147 @@ if PROD: HEADERS.append(("Strict-Transport-Security", "max-age=31536000"))
 # MS_ACCESS: "open" = every visitor is an administrator (no sign-in), "readonly" = every visitor is a researcher, "signin" = login required.
 # Locally the default is open. With MS_PROD=1 the default is readonly, so a deployment never exposes editing unless you choose it.
 ACCESS = os.environ.get("MS_ACCESS") or "readonly"
+
+def _demo_entry_count(st):
+    return len(st["inv"]) + len(st["transfers"]) + len(st["procurement"])
+
+@contextlib.contextmanager
+def _demo_session_lock(tok):
+    with _DEMO_META_LOCK:
+        session = SESS.get(tok)
+        expired = not session or session[1] < time.time()
+        if not expired:
+            entry = _DEMO_SESSION_LOCKS.get(tok)
+            if entry is None:
+                entry = {"lock": threading.Lock(), "refs": 0, "retired": False, "cleaned": False}
+                _DEMO_SESSION_LOCKS[tok] = entry
+            if not entry["retired"]: entry["refs"] += 1
+            else: expired = True
+    if expired:
+        _expire_session(tok)
+        raise HttpErr(401, "Sign in required.")
+    acquired = False
+    try:
+        entry["lock"].acquire()
+        acquired = True
+        with _DEMO_META_LOCK:
+            if entry["retired"]:
+                raise HttpErr(401, "Sign in required.")
+        yield
+    finally:
+        if acquired:
+            entry["lock"].release()
+        with _DEMO_META_LOCK:
+            entry["refs"] -= 1
+            if (entry["refs"] == 0 and entry["retired"] and entry["cleaned"]
+                    and _DEMO_SESSION_LOCKS.get(tok) is entry):
+                del _DEMO_SESSION_LOCKS[tok]
+
+def _discard_demo_state_locked(tok):
+    global _DEMO_TOTAL_ENTRIES
+    _DEMO.pop(tok, None)
+    _DEMO_TOTAL_ENTRIES -= _DEMO_ENTRY_COUNTS.pop(tok, 0)
+    entry = _DEMO_SESSION_LOCKS.get(tok)
+    if entry:
+        entry["cleaned"] = True
+        if entry["refs"] == 0 and entry["retired"]:
+            del _DEMO_SESSION_LOCKS[tok]
+
+def _expire_session(tok):
+    with _DEMO_META_LOCK:
+        SESS.pop(tok, None)
+        entry = _DEMO_SESSION_LOCKS.get(tok)
+        if entry:
+            entry["retired"] = True
+    if entry:
+        with entry["lock"]:
+            with _DEMO_META_LOCK:
+                _discard_demo_state_locked(tok)
+    else:
+        with _DEMO_META_LOCK:
+            _discard_demo_state_locked(tok)
+
+def _sweep_expired_sessions():
+    global _last_session_sweep
+    if not _SESSION_SWEEP_LOCK.acquire(False):
+        return
+    try:
+        now = time.monotonic()
+        if now - _last_session_sweep < _SESSION_SWEEP_INTERVAL:
+            return
+        cutoff = time.time()
+        with _DEMO_META_LOCK:
+            expired = [tok for tok, session in SESS.copy().items() if session[1] < cutoff]
+        for tok in expired:
+            _expire_session(tok)
+        _last_session_sweep = time.monotonic()
+    finally:
+        _SESSION_SWEEP_LOCK.release()
+
 def new_session(uid, visitor=False):
     now = time.time()
-    for k in [k for k, v in SESS.items() if v[1] < now]: SESS.pop(k, None); _DEMO.pop(k, None)
-    if len(SESS) > 10000: raise HttpErr(503, "Busy. Please try again shortly.")
-    tok = secrets.token_urlsafe(32); SESS[tok] = (uid, now + 3600, visitor)
+    with _DEMO_META_LOCK:
+        expired = [k for k, v in SESS.copy().items() if v[1] < now]
+    for k in expired:
+        _expire_session(k)
+    with _DEMO_META_LOCK:
+        if len(SESS) > 10000: raise HttpErr(503, "Busy. Please try again shortly.")
+        tok = secrets.token_urlsafe(32); SESS[tok] = (uid, now + 3600, visitor)
     return f"sid={tok}; HttpOnly; SameSite=Strict; Path=/; Max-Age=3600" + ("; Secure" if PROD else "")
+
+def _demo_clear_state(tok):
+    with _DEMO_META_LOCK:
+        _discard_demo_state_locked(tok)
 
 def _demo_get(tok):
     return _DEMO.setdefault(tok, {"inv": {}, "transfers": [], "procurement": {}, "next_id": 1})
 
+_DEMO_MAX_ENTRIES = 1024
+_DEMO_MAX_TOTAL_ENTRIES = 65536  # 64 fully populated researcher/visitor sessions
+def _demo_require_capacity(st, additional=1):
+    if _demo_entry_count(st) + additional > _DEMO_MAX_ENTRIES:
+        raise HttpErr(409, "Demo session limit reached. Reset the simulation to continue.")
+
+def _demo_mutate(tok, st, role, additional, operation):
+    global _DEMO_TOTAL_ENTRIES
+    if role != "researcher":
+        _demo_require_capacity(st, additional)
+        return operation()
+    with _DEMO_META_LOCK:
+        current = _demo_entry_count(st)
+        accounted = _DEMO_ENTRY_COUNTS.get(tok)
+        if accounted is None:
+            if _DEMO_TOTAL_ENTRIES + current > _DEMO_MAX_TOTAL_ENTRIES:
+                raise HttpErr(409, "Demo capacity is full. Reset a simulation or try again after sessions expire.")
+            _DEMO_TOTAL_ENTRIES += current
+            if current:
+                _DEMO_ENTRY_COUNTS[tok] = current
+        elif accounted != current:
+            _DEMO_TOTAL_ENTRIES += current - accounted
+        _demo_require_capacity(st, additional)
+        if _DEMO_TOTAL_ENTRIES + additional > _DEMO_MAX_TOTAL_ENTRIES:
+            raise HttpErr(409, "Demo capacity is full. Reset a simulation or try again after sessions expire.")
+        try:
+            return operation()
+        finally:
+            updated = _demo_entry_count(st)
+            _DEMO_TOTAL_ENTRIES += updated - current
+            if updated:
+                _DEMO_ENTRY_COUNTS[tok] = updated
+            else:
+                _DEMO_ENTRY_COUNTS.pop(tok, None)
+
+def _kpi_summary(R, tracked):
+    return dict(items_tracked=tracked, at_risk=len(R["risks"]), expiring=len(R["expiring"]),
+                waste_units=sum(x["at_risk_of_waste"] for x in R["expiring"]), transfers=len(R["transfers"]),
+                units_moved=sum(x["qty"] for x in R["transfers"]), procurement_units=sum(x["order_qty"] for x in R["procurement"]),
+                procurement_avoided_units=sum(x["covered_by_transfers"] for x in R["procurement"]), simulated=True,
+                expiry_buckets=[sum(1 for x in R["expiring"] if lo <= x["days_left"] <= hi)
+                                for lo, hi in ((-9999, 0), (1, 14), (15, 30), (31, 45), (46, 60))])
+
 def _demo_summary(st, facility_id=None):
     if not st["inv"] and not st["transfers"]:
-        R = recs()
+        R = recs(record_generation=False)
         with conn() as c: ic = c.execute("SELECT COUNT(*) FROM inventory").fetchone()[0]
     else:
         with conn() as c:
@@ -380,12 +563,7 @@ def _demo_summary(st, facility_id=None):
         R = scope(R, facility_id)
         with conn() as c:
             ic = c.execute("SELECT COUNT(*) FROM inventory WHERE facility_id=?", (facility_id,)).fetchone()[0]
-    summary = dict(items_tracked=ic, at_risk=len(R["risks"]), expiring=len(R["expiring"]),
-                   waste_units=sum(x["at_risk_of_waste"] for x in R["expiring"]), transfers=len(R["transfers"]),
-                   units_moved=sum(x["qty"] for x in R["transfers"]), procurement_units=sum(x["order_qty"] for x in R["procurement"]),
-                   procurement_avoided_units=sum(x["covered_by_transfers"] for x in R["procurement"]), simulated=True,
-                   expiry_buckets=[sum(1 for x in R["expiring"] if lo <= x["days_left"] <= hi) for lo, hi in ((-9999, 0), (1, 14), (15, 30), (31, 45), (46, 60))])
-    return summary, R
+    return _kpi_summary(R, ic), R
 
 def _demo_payload(tok, facility_id=None):
     st = _DEMO.get(tok) or {"inv": {}, "transfers": [], "procurement": {}, "next_id": 1}
@@ -399,6 +577,10 @@ def _demo_payload(tok, facility_id=None):
         procurement = {k: v for k, v in procurement.items() if k.startswith(f"{facility_id}-")}
     active = bool(inv or transfers or procurement)
     return {"active": active, "inv_overrides": inv, "transfers": transfers, "procurement": procurement, "summary": summary}
+
+def session_token(headers):
+    cookie = SimpleCookie(headers.get("Cookie", "")).get("sid")
+    return cookie.value if cookie else None
 
 class H(BaseHTTPRequestHandler):
     server_version, sys_version = "ms", ""
@@ -415,21 +597,94 @@ class H(BaseHTTPRequestHandler):
     def handle_any(self):
         try: self.dispatch()
         except HttpErr as e: self.send(e.code, {"error": e.msg})
-        except Exception: self.send(500, {"error": "Something went wrong. Please try again."})   # no internals exposed
+        except Exception:
+            logging.exception("Unexpected exception while handling HTTP request")
+            self.send(500, {"error": "Something went wrong. Please try again."})   # no internals exposed
     do_GET = do_POST = do_PATCH = do_PUT = do_DELETE = do_OPTIONS = handle_any
 
     def visitor(self):
-        tok = SimpleCookie(self.headers.get("Cookie", "")).get("sid"); s = SESS.get(tok.value) if tok else None
+        tok = session_token(self.headers)
+        with _DEMO_META_LOCK: s = SESS.get(tok) if tok else None
         return bool(s and s[2])
     def auth(self):
-        tok = SimpleCookie(self.headers.get("Cookie", "")).get("sid")
-        s = SESS.get(tok.value) if tok else None
-        if not s or s[1] < time.time(): raise HttpErr(401, "Sign in required.")
+        tok = session_token(self.headers)
+        with _DEMO_META_LOCK: s = SESS.get(tok) if tok else None
+        if not s: raise HttpErr(401, "Sign in required.")
+        if s[1] < time.time():
+            _expire_session(tok)
+            raise HttpErr(401, "Sign in required.")
         with conn() as c: u = c.execute("SELECT * FROM users WHERE id=?", (s[0],)).fetchone()
         if not u: raise HttpErr(401, "Sign in required.")
         return u
 
+    def demo_route(self, m, path, body, role, fac):
+        tok = session_token(self.headers) or ""
+        if (m, path) == ("GET", "/api/demo"): return 200, _demo_payload(tok, fac)
+        if (m, path) == ("POST", "/api/demo/reset"):
+            _demo_clear_state(tok)
+            return 200, _demo_payload(tok, fac)
+        if m == "POST" and path.startswith("/api/demo/inventory/"):
+            try: iid = int(path.rsplit("/", 1)[1])
+            except ValueError: raise HttpErr(404, "Not found.")
+            qty = need_int(body, "qty", 0, 10**6)
+            with conn() as c:
+                r = c.execute("SELECT id,facility_id FROM inventory WHERE id=?", (iid,)).fetchone()
+                if not r or (fac is not None and r["facility_id"] != fac): raise HttpErr(404, "Record not found.")
+            st = _demo_get(tok)
+            key = str(iid)
+            additional = int(key not in st["inv"])
+            _demo_mutate(tok, st, role, additional, lambda: st["inv"].__setitem__(key, qty))
+            return 200, _demo_payload(tok, fac)
+        if (m, path) == ("POST", "/api/demo/transfers"):
+            src, dst, med, qty = (need_int(body, k, 1, 10**6) for k in ("src", "dst", "medicine", "qty"))
+            if fac is not None and dst != fac: raise HttpErr(403, "You can only propose transfers to your own facility.")
+            st = _demo_get(tok); _, R = _demo_summary(st, fac)
+            match = next((t for t in R["transfers"] if (t["src"], t["dst"], t["medicine"]) == (src, dst, med)), None)
+            if not match or qty > match["qty"]: raise HttpErr(422, "This transfer is not supported by the current recommendations.")
+            def propose():
+                tid = st["next_id"]; st["next_id"] += 1
+                st["transfers"].insert(0, {"id": tid, "src": src, "dst": dst, "src_name": match["src_name"], "dst_name": match["dst_name"],
+                                           "medicine": med, "medicine_name": match["medicine_name"], "qty": qty, "status": "proposed"})
+                return tid
+            tid = _demo_mutate(tok, st, role, 1, propose)
+            return 201, {"id": tid, "state": _demo_payload(tok, fac)}
+        if m == "POST" and path.startswith("/api/demo/transfers/") and path.endswith("/approve"):
+            try: tid = int(path.split("/")[4])
+            except ValueError: raise HttpErr(404, "Not found.")
+            st = _demo_get(tok)
+            t = next((x for x in st["transfers"] if x["id"] == tid), None)
+            if not t: raise HttpErr(404, "Transfer not found.")
+            if fac is not None and t["src"] != fac: raise HttpErr(403, "You can only approve transfers from your own facility.")
+            if t["status"] != "proposed": raise HttpErr(409, "Transfer already processed.")
+            with conn() as c:
+                s = c.execute("SELECT id,qty,safety FROM inventory WHERE facility_id=? AND medicine_id=?", (t["src"], t["medicine"])).fetchone()
+                d = c.execute("SELECT id,qty FROM inventory WHERE facility_id=? AND medicine_id=?", (t["dst"], t["medicine"])).fetchone()
+            if not s or not d: raise HttpErr(422, "Inventory record not found.")
+            sq = st["inv"].get(str(s["id"]), s["qty"]); dq = st["inv"].get(str(d["id"]), d["qty"])
+            if sq - t["qty"] < s["safety"]: raise HttpErr(422, "Stock has changed; the source can no longer spare this quantity.")
+            new_inventory = {str(s["id"]), str(d["id"])} - st["inv"].keys()
+            additional = len(new_inventory)
+            def approve():
+                st["inv"][str(s["id"])] = sq - t["qty"]; st["inv"][str(d["id"])] = dq + t["qty"]
+                t["status"] = "executed"
+            _demo_mutate(tok, st, role, additional, approve)
+            return 200, {"id": tid, "status": "executed", "state": _demo_payload(tok, fac)}
+        if (m, path) == ("POST", "/api/demo/procurement"):
+            f_id, m_id = need_int(body, "facility", 1, 10**6), need_int(body, "medicine", 1, 10**6)
+            if fac is not None and f_id != fac: raise HttpErr(403, "You can only decide procurement for your own facility.")
+            status = str(body.get("status", ""))
+            if status not in ("approved", "deferred", "pending"): raise HttpErr(422, "Invalid decision status.")
+            st = _demo_get(tok); key = f"{f_id}-{m_id}"
+            if status == "pending":
+                _demo_mutate(tok, st, role, 0, lambda: st["procurement"].pop(key, None))
+            else:
+                additional = int(key not in st["procurement"])
+                _demo_mutate(tok, st, role, additional, lambda: st["procurement"].__setitem__(key, status))
+            return 200, _demo_payload(tok, fac)
+        raise HttpErr(404, "Not found.")
+
     def dispatch(self):
+        _sweep_expired_sessions()
         m = self.command
         if self.headers.get_all("Expect", []):
             self.close_connection = True
@@ -500,61 +755,15 @@ class H(BaseHTTPRequestHandler):
             return self.send(200, {"username": u0["username"], "role": u0["role"], "facility_id": u0["facility_id"], "visitor": self.visitor()})
         user = self.auth(); role = user["role"]; fac = user["facility_id"] if role == "manager" else None
         if (m, path) == ("POST", "/api/logout"):
-            tok = SimpleCookie(self.headers.get("Cookie", "")).get("sid")
-            if tok: SESS.pop(tok.value, None); _DEMO.pop(tok.value, None)
+            tok = session_token(self.headers)
+            if tok: _expire_session(tok)
             return self.send(200, {})
         if path.startswith("/api/demo"):
-            tok_c = SimpleCookie(self.headers.get("Cookie", "")).get("sid")
-            tok = tok_c.value if tok_c else ""
-            if role == "researcher" and m != "GET": raise HttpErr(403, "Read-only account.")
-            if (m, path) == ("GET", "/api/demo"): return self.send(200, _demo_payload(tok, fac))
-            if (m, path) == ("POST", "/api/demo/reset"): _DEMO.pop(tok, None); return self.send(200, _demo_payload(tok, fac))
-            if m == "POST" and path.startswith("/api/demo/inventory/"):
-                try: iid = int(path.rsplit("/", 1)[1])
-                except ValueError: raise HttpErr(404, "Not found.")
-                qty = need_int(body, "qty", 0, 10**6)
-                with conn() as c:
-                    r = c.execute("SELECT id,facility_id FROM inventory WHERE id=?", (iid,)).fetchone()
-                    if not r or (fac is not None and r["facility_id"] != fac): raise HttpErr(404, "Record not found.")
-                st = _demo_get(tok); st["inv"][str(iid)] = qty
-                return self.send(200, _demo_payload(tok, fac))
-            if (m, path) == ("POST", "/api/demo/transfers"):
-                src, dst, med, qty = (need_int(body, k, 1, 10**6) for k in ("src", "dst", "medicine", "qty"))
-                if fac is not None and dst != fac: raise HttpErr(403, "You can only propose transfers to your own facility.")
-                st = _demo_get(tok); _, R = _demo_summary(st, fac)
-                match = next((t for t in R["transfers"] if (t["src"], t["dst"], t["medicine"]) == (src, dst, med)), None)
-                if not match or qty > match["qty"]: raise HttpErr(422, "This transfer is not supported by the current recommendations.")
-                tid = st["next_id"]; st["next_id"] += 1
-                st["transfers"].insert(0, {"id": tid, "src": src, "dst": dst, "src_name": match["src_name"], "dst_name": match["dst_name"],
-                                           "medicine": med, "medicine_name": match["medicine_name"], "qty": qty, "status": "proposed"})
-                return self.send(201, {"id": tid, "state": _demo_payload(tok, fac)})
-            if m == "POST" and path.startswith("/api/demo/transfers/") and path.endswith("/approve"):
-                try: tid = int(path.split("/")[4])
-                except ValueError: raise HttpErr(404, "Not found.")
-                st = _demo_get(tok)
-                t = next((x for x in st["transfers"] if x["id"] == tid), None)
-                if not t: raise HttpErr(404, "Transfer not found.")
-                if fac is not None and t["src"] != fac: raise HttpErr(403, "You can only approve transfers from your own facility.")
-                if t["status"] != "proposed": raise HttpErr(409, "Transfer already processed.")
-                with conn() as c:
-                    s = c.execute("SELECT id,qty,safety FROM inventory WHERE facility_id=? AND medicine_id=?", (t["src"], t["medicine"])).fetchone()
-                    d = c.execute("SELECT id,qty FROM inventory WHERE facility_id=? AND medicine_id=?", (t["dst"], t["medicine"])).fetchone()
-                if not s or not d: raise HttpErr(422, "Inventory record not found.")
-                sq = st["inv"].get(str(s["id"]), s["qty"]); dq = st["inv"].get(str(d["id"]), d["qty"])
-                if sq - t["qty"] < s["safety"]: raise HttpErr(422, "Stock has changed; the source can no longer spare this quantity.")
-                st["inv"][str(s["id"])] = sq - t["qty"]; st["inv"][str(d["id"])] = dq + t["qty"]
-                t["status"] = "executed"
-                return self.send(200, {"id": tid, "status": "executed", "state": _demo_payload(tok, fac)})
-            if (m, path) == ("POST", "/api/demo/procurement"):
-                f_id, m_id = need_int(body, "facility", 1, 10**6), need_int(body, "medicine", 1, 10**6)
-                if fac is not None and f_id != fac: raise HttpErr(403, "You can only decide procurement for your own facility.")
-                status = str(body.get("status", ""))
-                if status not in ("approved", "deferred", "pending"): raise HttpErr(422, "Invalid decision status.")
-                st = _demo_get(tok); key = f"{f_id}-{m_id}"
-                if status == "pending": st["procurement"].pop(key, None)
-                else: st["procurement"][key] = status
-                return self.send(200, _demo_payload(tok, fac))
-            raise HttpErr(404, "Not found.")
+            tok = session_token(self.headers) or ""
+            with _demo_session_lock(tok):
+                code, payload = self.demo_route(m, path, body, role, fac)
+                response_body = json.dumps(payload).encode()
+            return self.send(code, response_body)
         if (m, path) == ("GET", "/api/me"): return self.send(200, {"username": user["username"], "role": role, "facility_id": user["facility_id"], "visitor": self.visitor()})
         if path == "/api/audit":
             if m != "GET": raise HttpErr(405, "Audit logs are read-only.")
@@ -568,11 +777,7 @@ class H(BaseHTTPRequestHandler):
             R = scope(d, want, q.get("q", ""))
             with conn() as c:
                 tracked = c.execute("SELECT COUNT(*) FROM inventory" + (" WHERE facility_id=?" if want else ""), (want,) if want else ()).fetchone()[0]
-            summary = dict(items_tracked=tracked, at_risk=len(R["risks"]), expiring=len(R["expiring"]),
-                           waste_units=sum(x["at_risk_of_waste"] for x in R["expiring"]), transfers=len(R["transfers"]),
-                           units_moved=sum(x["qty"] for x in R["transfers"]), procurement_units=sum(x["order_qty"] for x in R["procurement"]),
-                           procurement_avoided_units=sum(x["covered_by_transfers"] for x in R["procurement"]), simulated=True,
-                           expiry_buckets=[sum(1 for x in R["expiring"] if lo <= x["days_left"] <= hi) for lo, hi in ((-9999, 0), (1, 14), (15, 30), (31, 45), (46, 60))])
+            summary = _kpi_summary(R, tracked)
             sec = q.get("section")
             if sec is None: return self.send(200, dict(summary=summary))
             if sec not in R: raise HttpErr(422, "Unknown section.")
@@ -623,7 +828,15 @@ class H(BaseHTTPRequestHandler):
             kind = q.get("kind", "")
             if kind == "evaluation":
                 if "ev" not in _cache: _cache["ev"] = evaluate()
-                rows = [{"metric": k, "value": v} for k, v in _cache["ev"].items() if not isinstance(v, dict)] + [{"metric": "stockout_" + k, "value": v} for k, v in _cache["ev"]["stockout"].items()]
+                evaluation = _cache["ev"]
+                rows = [{"metric": k, "value": v} for k, v in evaluation.items() if not isinstance(v, dict)]
+                rows += [{"metric": "stockout_" + k, "value": v} for k, v in evaluation["stockout"].items()]
+                baseline = evaluation.get("operational_8_week_mean")
+                if baseline:
+                    rows += [{"metric": "operational_8_week_mean_" + k, "value": v}
+                             for k, v in baseline.items() if not isinstance(v, dict)]
+                    rows += [{"metric": "operational_8_week_mean_stockout_" + k, "value": v}
+                             for k, v in baseline["stockout"].items()]
                 data = csv_bytes(rows, ["metric", "value"])
             elif kind in REPORTS:
                 key, cols = REPORTS[kind]; data = csv_bytes(scope(recs(), fac)[key][:5000], cols)
