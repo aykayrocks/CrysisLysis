@@ -61,6 +61,18 @@ The frontend is deployed on Vercel, with the Python API hosted separately on Rai
 
 The React frontend makes same-origin `/api` requests. In production, the Vercel API function forwards these requests to the Railway backend using the `BACKEND_URL` environment variable.
 
+## SQLite data integrity
+
+Every backend SQLite connection enables foreign-key enforcement. The schema
+relates users and inventory to their facilities and medicines, consumption
+records to facilities and medicines, transfers to their source/destination
+facilities, medicine and users, and audit entries to their user when present.
+
+On startup, a versioned migration adds the missing constraints to existing
+databases. It checks for orphaned references before rebuilding affected tables,
+preserves their data, explicit indexes and triggers, and stops without
+rebuilding if orphaned rows are found.
+
 ## Access control
 
 CrysisLysis supports configurable access modes:
@@ -132,6 +144,7 @@ It reports:
 | Role-based access | Backend authentication and authorization | Security tests |
 | Simulation isolation | Session-scoped demo state | Sandbox regression tests |
 | Evaluation transparency | Historical mean baseline and operational metrics | Evaluation tests |
+| SQLite referential integrity | Per-connection foreign-key enforcement and versioned migration | Invalid-reference, migration-preservation and orphan-abort tests |
 
 ## Local Development
 

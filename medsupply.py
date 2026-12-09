@@ -21,17 +21,37 @@ CREATE TABLE IF NOT EXISTS inventory(id INTEGER PRIMARY KEY,facility_id INTEGER 
   safety INTEGER NOT NULL CHECK(safety>=0),rate REAL NOT NULL CHECK(rate>=0),UNIQUE(facility_id,medicine_id));
 CREATE INDEX IF NOT EXISTS ix_inv_med ON inventory(medicine_id);
 CREATE TABLE IF NOT EXISTS consumption(facility_id INTEGER,medicine_id INTEGER,week INTEGER,qty INTEGER,
-  PRIMARY KEY(facility_id,medicine_id,week)) WITHOUT ROWID;
+  PRIMARY KEY(facility_id,medicine_id,week),FOREIGN KEY(facility_id) REFERENCES facilities(id),
+  FOREIGN KEY(medicine_id) REFERENCES medicines(id)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS transfers(id INTEGER PRIMARY KEY,src INTEGER NOT NULL,dst INTEGER NOT NULL,medicine_id INTEGER NOT NULL,
   qty INTEGER NOT NULL CHECK(qty>0),status TEXT NOT NULL DEFAULT 'proposed' CHECK(status IN('proposed','executed')),
-  created_by INTEGER,approved_by INTEGER);
-CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,ts TEXT NOT NULL,user_id INTEGER,action TEXT NOT NULL,detail TEXT);
+  created_by INTEGER REFERENCES users(id),approved_by INTEGER REFERENCES users(id),
+  FOREIGN KEY(src) REFERENCES facilities(id),FOREIGN KEY(dst) REFERENCES facilities(id),
+  FOREIGN KEY(medicine_id) REFERENCES medicines(id));
+CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,ts TEXT NOT NULL,user_id INTEGER REFERENCES users(id),action TEXT NOT NULL,detail TEXT);
 CREATE TRIGGER IF NOT EXISTS audit_no_upd BEFORE UPDATE ON audit BEGIN SELECT RAISE(ABORT,'audit log is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS audit_no_del BEFORE DELETE ON audit BEGIN SELECT RAISE(ABORT,'audit log is append-only'); END;
 """
 
 # ---------- database access (small connection pool, parameterised queries only) ----------
 _pools = {}
+_SCHEMA_VERSION = 1
+_SCHEMA_LOCK = threading.Lock()
+_NEW_FOREIGN_KEYS = {
+    "consumption": {
+        ("facilities", "facility_id", "id"),
+        ("medicines", "medicine_id", "id"),
+    },
+    "transfers": {
+        ("facilities", "src", "id"),
+        ("facilities", "dst", "id"),
+        ("medicines", "medicine_id", "id"),
+        ("users", "created_by", "id"),
+        ("users", "approved_by", "id"),
+    },
+    "audit": {("users", "user_id", "id")},
+}
+
 @contextlib.contextmanager
 def conn():
     path = os.environ.get("MS_DB", os.path.join(HERE, "medsupply.db"))
@@ -39,9 +59,92 @@ def conn():
     try: c = p.get_nowait()
     except queue.Empty:
         c = sqlite3.connect(path, timeout=10, check_same_thread=False, isolation_level=None)
-        c.row_factory = sqlite3.Row; c.execute("PRAGMA journal_mode=WAL")
+        c.row_factory = sqlite3.Row
+        c.execute("PRAGMA foreign_keys=ON")
+        if c.execute("PRAGMA foreign_keys").fetchone()[0] != 1:
+            c.close()
+            raise RuntimeError("SQLite foreign-key enforcement could not be enabled.")
+        c.execute("PRAGMA journal_mode=WAL")
     try: yield c
     finally: p.put(c)
+
+def _foreign_key_definitions(c, table):
+    return {(r["table"], r["from"], r["to"]) for r in c.execute(f'PRAGMA foreign_key_list("{table}")')}
+
+def _orphan_counts(c):
+    checks = (
+        ("users.facility_id -> facilities.id", "SELECT COUNT(*) FROM users x LEFT JOIN facilities p ON p.id=x.facility_id WHERE x.facility_id IS NOT NULL AND p.id IS NULL"),
+        ("inventory.facility_id -> facilities.id", "SELECT COUNT(*) FROM inventory x LEFT JOIN facilities p ON p.id=x.facility_id WHERE p.id IS NULL"),
+        ("inventory.medicine_id -> medicines.id", "SELECT COUNT(*) FROM inventory x LEFT JOIN medicines p ON p.id=x.medicine_id WHERE p.id IS NULL"),
+        ("consumption.facility_id -> facilities.id", "SELECT COUNT(*) FROM consumption x LEFT JOIN facilities p ON p.id=x.facility_id WHERE x.facility_id IS NOT NULL AND p.id IS NULL"),
+        ("consumption.medicine_id -> medicines.id", "SELECT COUNT(*) FROM consumption x LEFT JOIN medicines p ON p.id=x.medicine_id WHERE x.medicine_id IS NOT NULL AND p.id IS NULL"),
+        ("transfers.src -> facilities.id", "SELECT COUNT(*) FROM transfers x LEFT JOIN facilities p ON p.id=x.src WHERE p.id IS NULL"),
+        ("transfers.dst -> facilities.id", "SELECT COUNT(*) FROM transfers x LEFT JOIN facilities p ON p.id=x.dst WHERE p.id IS NULL"),
+        ("transfers.medicine_id -> medicines.id", "SELECT COUNT(*) FROM transfers x LEFT JOIN medicines p ON p.id=x.medicine_id WHERE p.id IS NULL"),
+        ("transfers.created_by -> users.id", "SELECT COUNT(*) FROM transfers x LEFT JOIN users p ON p.id=x.created_by WHERE x.created_by IS NOT NULL AND p.id IS NULL"),
+        ("transfers.approved_by -> users.id", "SELECT COUNT(*) FROM transfers x LEFT JOIN users p ON p.id=x.approved_by WHERE x.approved_by IS NOT NULL AND p.id IS NULL"),
+        ("audit.user_id -> users.id", "SELECT COUNT(*) FROM audit x LEFT JOIN users p ON p.id=x.user_id WHERE x.user_id IS NOT NULL AND p.id IS NULL"),
+    )
+    orphans = {label: c.execute(query).fetchone()[0] for label, query in checks}
+    return {label: count for label, count in orphans.items() if count}
+
+def _rebuild_with_foreign_keys(c, table, create_sql, columns):
+    saved_objects = c.execute(
+        "SELECT sql FROM sqlite_master WHERE tbl_name=? AND type IN ('index','trigger') AND sql IS NOT NULL ORDER BY type,name",
+        (table,),
+    ).fetchall()
+    temporary = table + "__fk_migration"
+    c.execute(create_sql)
+    column_list = ",".join(columns)
+    c.execute(f"INSERT INTO {temporary} ({column_list}) SELECT {column_list} FROM {table}")
+    c.execute(f'DROP TABLE "{table}"')
+    c.execute(f'ALTER TABLE "{temporary}" RENAME TO "{table}"')
+    for row in saved_objects:
+        c.execute(row["sql"])
+
+def initialize_database():
+    with _SCHEMA_LOCK, conn() as c:
+        version = c.execute("PRAGMA user_version").fetchone()[0]
+        if version > _SCHEMA_VERSION:
+            raise RuntimeError(f"Database schema version {version} is newer than supported version {_SCHEMA_VERSION}.")
+        c.executescript(SCHEMA)
+        definitions = {table: _foreign_key_definitions(c, table) for table in _NEW_FOREIGN_KEYS}
+        missing = {table for table, expected in _NEW_FOREIGN_KEYS.items() if not expected.issubset(definitions[table])}
+        if version == _SCHEMA_VERSION and missing:
+            raise RuntimeError(f"Database schema version {version} is missing foreign keys for: {', '.join(sorted(missing))}.")
+        c.execute("BEGIN IMMEDIATE")
+        try:
+            violations = [tuple(row) for row in c.execute("PRAGMA foreign_key_check")]
+            orphans = _orphan_counts(c)
+            if violations or orphans:
+                details = "; ".join(f"{name}: {count}" for name, count in sorted(orphans.items()))
+                if violations:
+                    details = (details + "; " if details else "") + f"declared foreign-key violations: {len(violations)}"
+                raise RuntimeError(f"Cannot migrate SQLite foreign keys while orphaned references exist ({details}).")
+            if version < _SCHEMA_VERSION:
+                if "consumption" in missing:
+                    _rebuild_with_foreign_keys(c, "consumption",
+                        "CREATE TABLE consumption__fk_migration(facility_id INTEGER,medicine_id INTEGER,week INTEGER,qty INTEGER,"
+                        "PRIMARY KEY(facility_id,medicine_id,week),FOREIGN KEY(facility_id) REFERENCES facilities(id),"
+                        "FOREIGN KEY(medicine_id) REFERENCES medicines(id)) WITHOUT ROWID",
+                        ("facility_id", "medicine_id", "week", "qty"))
+                if "transfers" in missing:
+                    _rebuild_with_foreign_keys(c, "transfers",
+                        "CREATE TABLE transfers__fk_migration(id INTEGER PRIMARY KEY,src INTEGER NOT NULL REFERENCES facilities(id),"
+                        "dst INTEGER NOT NULL REFERENCES facilities(id),medicine_id INTEGER NOT NULL REFERENCES medicines(id),"
+                        "qty INTEGER NOT NULL CHECK(qty>0),status TEXT NOT NULL DEFAULT 'proposed' CHECK(status IN('proposed','executed')),"
+                        "created_by INTEGER REFERENCES users(id),approved_by INTEGER REFERENCES users(id))",
+                        ("id", "src", "dst", "medicine_id", "qty", "status", "created_by", "approved_by"))
+                if "audit" in missing:
+                    _rebuild_with_foreign_keys(c, "audit",
+                        "CREATE TABLE audit__fk_migration(id INTEGER PRIMARY KEY,ts TEXT NOT NULL,user_id INTEGER REFERENCES users(id),"
+                        "action TEXT NOT NULL,detail TEXT)",
+                        ("id", "ts", "user_id", "action", "detail"))
+            c.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
+            c.execute("COMMIT")
+        except BaseException:
+            if c.in_transaction: c.execute("ROLLBACK")
+            raise
 
 def audit(c, uid, action, detail):
     c.execute("INSERT INTO audit(ts,user_id,action,detail) VALUES(?,?,?,?)",
@@ -71,8 +174,9 @@ def seed(n_fac=500, n_med=100, per=8, weeks=104, rs=7, password=None):
     rest of the network so only they interact. Consumption is stored as weekly totals (about 416k rows at full scale)."""
     r = random.Random(rs); today = date.today(); ng, mg = n_fac - 3, n_med - 3
     password = password or os.environ.get("MS_SEED_PASSWORD") or secrets.token_urlsafe(9)
+    initialize_database()
     with conn() as c:
-        c.executescript(SCHEMA); c.execute("BEGIN")
+        c.execute("BEGIN")
         facs = [(i, f"{DISTRICTS[i % 15]} {KINDS[(i // 15) % 3]} {i:03d}", r.uniform(0, 1200), r.uniform(0, 1200)) for i in range(1, ng + 1)]
         facs += [(ng + 1, "Facility A", 3000, 3000), (ng + 2, "Facility B", 3060, 3000), (ng + 3, "Facility C", 3000, 3090)]
         c.executemany("INSERT INTO facilities VALUES(?,?,?,?)", facs)
@@ -940,6 +1044,7 @@ class RequestTimeoutHTTPServer(ThreadingHTTPServer):
         return request, client_address
 
 def serve(port=8000, host="127.0.0.1"):
+    initialize_database()
     srv = RequestTimeoutHTTPServer((host, port), H); srv.daemon_threads = True; return srv
 
 if __name__ == "__main__":

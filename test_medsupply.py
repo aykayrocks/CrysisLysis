@@ -1,4 +1,4 @@
-import os, json, socket, sqlite3, tempfile, threading, time, unittest, urllib.request, urllib.error
+import os, json, queue, socket, sqlite3, tempfile, threading, time, unittest, urllib.request, urllib.error
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
@@ -13,6 +13,88 @@ TODAY = date.today()
 def row(f, m, qty, rate, lead=10, safety=50, days=300, x=0, y=0):
     return dict(f=f, fn=f"F{f}", m=m, mn=f"M{m}", qty=qty, rate=rate, lead=lead, safety=safety, x=x, y=y,
                 expiry=(TODAY + timedelta(days=days)).isoformat())
+
+class ForeignKeyMigration(unittest.TestCase):
+    LEGACY_SCHEMA = """
+    CREATE TABLE facilities(id INTEGER PRIMARY KEY,name TEXT NOT NULL,x REAL NOT NULL,y REAL NOT NULL);
+    CREATE TABLE medicines(id INTEGER PRIMARY KEY,name TEXT NOT NULL,lead_days INTEGER NOT NULL CHECK(lead_days>0));
+    CREATE TABLE users(id INTEGER PRIMARY KEY,username TEXT UNIQUE NOT NULL,pw TEXT NOT NULL,
+      role TEXT NOT NULL CHECK(role IN('admin','manager','researcher')),facility_id INTEGER REFERENCES facilities(id));
+    CREATE TABLE inventory(id INTEGER PRIMARY KEY,facility_id INTEGER NOT NULL REFERENCES facilities(id),
+      medicine_id INTEGER NOT NULL REFERENCES medicines(id),qty INTEGER NOT NULL CHECK(qty>=0),expiry TEXT NOT NULL,
+      safety INTEGER NOT NULL CHECK(safety>=0),rate REAL NOT NULL CHECK(rate>=0),UNIQUE(facility_id,medicine_id));
+    CREATE INDEX ix_inv_med ON inventory(medicine_id);
+    CREATE TABLE consumption(facility_id INTEGER,medicine_id INTEGER,week INTEGER,qty INTEGER,
+      PRIMARY KEY(facility_id,medicine_id,week)) WITHOUT ROWID;
+    CREATE TABLE transfers(id INTEGER PRIMARY KEY,src INTEGER NOT NULL,dst INTEGER NOT NULL,medicine_id INTEGER NOT NULL,
+      qty INTEGER NOT NULL CHECK(qty>0),status TEXT NOT NULL DEFAULT 'proposed' CHECK(status IN('proposed','executed')),
+      created_by INTEGER,approved_by INTEGER);
+    CREATE INDEX ix_transfers_status_test ON transfers(status);
+    CREATE TABLE audit(id INTEGER PRIMARY KEY,ts TEXT NOT NULL,user_id INTEGER,action TEXT NOT NULL,detail TEXT);
+    CREATE TRIGGER audit_no_upd BEFORE UPDATE ON audit BEGIN SELECT RAISE(ABORT,'audit log is append-only'); END;
+    CREATE TRIGGER audit_no_del BEFORE DELETE ON audit BEGIN SELECT RAISE(ABORT,'audit log is append-only'); END;
+    """
+
+    def create_legacy_database(self, path, orphan=False):
+        c = sqlite3.connect(path)
+        try:
+            c.executescript(self.LEGACY_SCHEMA)
+            c.execute("INSERT INTO facilities VALUES(1,'Facility',0,0)")
+            c.execute("INSERT INTO medicines VALUES(1,'Medicine',5)")
+            c.execute("INSERT INTO users VALUES(1,'user','pw','admin',1)")
+            c.execute("INSERT INTO inventory(facility_id,medicine_id,qty,expiry,safety,rate) VALUES(1,1,10,'2030-01-01',1,1)")
+            c.execute("INSERT INTO consumption VALUES(?,?,?,?)", (999 if orphan else 1, 1, 1, 5))
+            c.execute("INSERT INTO transfers VALUES(1,1,1,1,1,'executed',1,1)")
+            c.execute("INSERT INTO audit VALUES(1,'2026-01-01',1,'test','{}')")
+            c.commit()
+        finally:
+            c.close()
+
+    def initialize_path(self, path):
+        with patch.dict(os.environ, {"MS_DB": path}):
+            try:
+                ms.initialize_database()
+            finally:
+                pool = ms._pools.pop(path, None)
+                if pool:
+                    while True:
+                        try: pool.get_nowait().close()
+                        except queue.Empty: break
+
+    def test_existing_database_migration_preserves_rows_indexes_and_triggers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "legacy.db")
+            self.create_legacy_database(path)
+            self.initialize_path(path)
+            self.initialize_path(path)
+            c = sqlite3.connect(path)
+            try:
+                self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0], 1)
+                self.assertEqual(c.execute("SELECT COUNT(*) FROM inventory").fetchone()[0], 1)
+                self.assertEqual(c.execute("SELECT COUNT(*) FROM consumption").fetchone()[0], 1)
+                self.assertEqual(c.execute("SELECT COUNT(*) FROM transfers").fetchone()[0], 1)
+                self.assertEqual(c.execute("SELECT COUNT(*) FROM audit").fetchone()[0], 1)
+                self.assertIsNotNone(c.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='ix_transfers_status_test'").fetchone())
+                self.assertEqual(c.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND tbl_name='audit'").fetchone()[0], 2)
+                self.assertEqual(c.execute("PRAGMA foreign_key_check").fetchall(), [])
+                for table, expected_count in (("consumption", 2), ("transfers", 5), ("audit", 1)):
+                    self.assertEqual(len(c.execute(f'PRAGMA foreign_key_list("{table}")').fetchall()), expected_count)
+            finally:
+                c.close()
+
+    def test_migration_refuses_orphans_without_rebuilding_or_dropping_data(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "orphan.db")
+            self.create_legacy_database(path, orphan=True)
+            with self.assertRaisesRegex(RuntimeError, "orphaned references exist"):
+                self.initialize_path(path)
+            c = sqlite3.connect(path)
+            try:
+                self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0], 0)
+                self.assertEqual(c.execute("SELECT facility_id FROM consumption").fetchone()[0], 999)
+                self.assertEqual(c.execute("PRAGMA foreign_key_list(consumption)").fetchall(), [])
+            finally:
+                c.close()
 
 class Engine(unittest.TestCase):
     def test_stockout_flagged_and_not_flagged(self):
@@ -305,6 +387,46 @@ class Api(unittest.TestCase):
         ms.VER[0] += 1
     def inv_id(self, f, m=1):
         with ms.conn() as c: return c.execute("SELECT id FROM inventory WHERE facility_id=? AND medicine_id=?", (f, m)).fetchone()[0]
+
+    def test_sqlite_foreign_keys_are_enabled_on_each_connection_and_valid_writes_work(self):
+        with ms.conn() as first:
+            self.assertEqual(first.execute("PRAGMA foreign_keys").fetchone()[0], 1)
+            with ms.conn() as second:
+                self.assertEqual(second.execute("PRAGMA foreign_keys").fetchone()[0], 1)
+        with ms.conn() as c:
+            self.assertGreater(c.execute("SELECT COUNT(*) FROM inventory").fetchone()[0], 0)
+            self.assertGreater(c.execute("SELECT COUNT(*) FROM consumption").fetchone()[0], 0)
+            self.assertGreater(c.execute("SELECT COUNT(*) FROM users").fetchone()[0], 0)
+            c.execute("BEGIN")
+            c.execute("INSERT INTO facilities VALUES(900001,'FK test facility',0,0)")
+            c.execute("INSERT INTO medicines VALUES(900001,'FK test medicine',5)")
+            uid = c.execute("INSERT INTO users(username,pw,role,facility_id) VALUES('fk_test_user','pw','manager',900001)").lastrowid
+            c.execute("INSERT INTO inventory(facility_id,medicine_id,qty,expiry,safety,rate) VALUES(900001,900001,10,'2030-01-01',1,1)")
+            c.execute("INSERT INTO consumption VALUES(900001,900001,0,5)")
+            tid = c.execute("INSERT INTO transfers(src,dst,medicine_id,qty,created_by) VALUES(900001,900001,900001,1,?)", (uid,)).lastrowid
+            c.execute("UPDATE transfers SET status='executed',approved_by=? WHERE id=?", (uid, tid))
+            ms.audit(c, uid, "fk_test", {})
+            c.execute("ROLLBACK")
+
+    def test_invalid_foreign_key_references_are_rejected(self):
+        statements = (
+            ("INSERT INTO users(username,pw,role,facility_id) VALUES('fk_bad_user','pw','researcher',-999)", ()),
+            ("INSERT INTO inventory(facility_id,medicine_id,qty,expiry,safety,rate) VALUES(-999,1,1,'2030-01-01',0,1)", ()),
+            ("INSERT INTO inventory(facility_id,medicine_id,qty,expiry,safety,rate) VALUES(1,-999,1,'2030-01-01',0,1)", ()),
+            ("INSERT INTO consumption VALUES(-999,1,0,1)", ()),
+            ("INSERT INTO consumption VALUES(1,-999,0,1)", ()),
+            ("INSERT INTO transfers(src,dst,medicine_id,qty) VALUES(-999,1,1,1)", ()),
+            ("INSERT INTO transfers(src,dst,medicine_id,qty) VALUES(1,-999,1,1)", ()),
+            ("INSERT INTO transfers(src,dst,medicine_id,qty) VALUES(1,1,-999,1)", ()),
+            ("INSERT INTO transfers(src,dst,medicine_id,qty,created_by) VALUES(1,1,1,1,-999)", ()),
+            ("INSERT INTO transfers(src,dst,medicine_id,qty,approved_by) VALUES(1,1,1,1,-999)", ()),
+            ("INSERT INTO audit(ts,user_id,action,detail) VALUES('2026-01-01',-999,'fk_test','{}')", ()),
+        )
+        with ms.conn() as c:
+            self.assertEqual(c.execute("PRAGMA foreign_keys").fetchone()[0], 1)
+            for statement, values in statements:
+                with self.subTest(statement=statement), self.assertRaises(sqlite3.IntegrityError):
+                    c.execute(statement, values)
 
     # ---- security ----
     def test_s17_negative_content_length_rejected(self):
