@@ -61,6 +61,78 @@ The frontend is deployed on Vercel, with the Python API hosted separately on Rai
 
 The React frontend makes same-origin `/api` requests. In production, the Vercel API function forwards these requests to the Railway backend using the `BACKEND_URL` environment variable.
 
+## Access control
+
+CrysisLysis supports configurable access modes:
+
+| Mode | Behaviour |
+|---|---|
+| `open` | Visitors receive administrator access. Intended for local development only. |
+| `readonly` | Visitors receive researcher-level access. |
+| `signin` | Users must authenticate before accessing protected functionality. |
+
+### Roles
+
+| Role | Access |
+|---|---|
+| Admin | Administrative operations and system-wide management. |
+| Manager | Operations scoped to the assigned facility. |
+| Researcher | Analysis, reports and permitted simulation functionality. |
+| Readonly visitor | Researcher-level demo access without an account. |
+
+Production deployments should use an explicitly selected access mode.
+
+## Researcher simulation sandbox
+
+Researchers and readonly visitors can explore hypothetical
+inventory and transfer scenarios without modifying persistent
+application data.
+
+- Simulation changes are isolated by session.
+- Simulated inventory, procurement and transfer state is
+  maintained separately from the main database.
+- Simulation operations do not modify real inventory records.
+- Per-session and aggregate state limits prevent unbounded
+  memory consumption.
+- Expired sessions release their associated simulation state.
+
+The sandbox is intended for experimentation and demonstration,
+not execution of real medicine transfers.
+
+## Evaluation methodology
+
+The evaluation module compares operational stockout predictions
+against a historical mean baseline.
+
+It reports:
+
+- Mean Absolute Error (MAE) for demand estimation.
+- Stockout classification metrics, including F1.
+- Comparative performance of the operational method and baseline.
+
+### Evaluation limitations
+
+- Evaluation data is synthetic.
+- Historical consumption is represented in weekly intervals.
+- Partial evaluation horizons assume uniform demand within a week.
+- Results do not establish performance on real-world hospital
+  inventory datasets.
+- The system does not use a trained machine learning model.
+
+## Requirements traceability
+
+| Requirement | Implementation | Verification |
+|---|---|---|
+| Stockout risk identification | Inventory analysis engine | Backend tests |
+| Expiry risk identification | Expiry analysis | Backend tests |
+| Surplus identification | Surplus calculations | Backend tests |
+| Feasible redistribution | Transfer recommendation engine | Transfer validation tests |
+| Human approval | Transfer proposal and approval workflow | Authorization and approval tests |
+| Procurement estimation | Procurement calculation engine | Evaluation and API tests |
+| Role-based access | Backend authentication and authorization | Security tests |
+| Simulation isolation | Session-scoped demo state | Sandbox regression tests |
+| Evaluation transparency | Historical mean baseline and operational metrics | Evaluation tests |
+
 ## Local Development
 
 ### Requirements
@@ -148,6 +220,37 @@ MS_DB=/data/medsupply.db
 ```
 
 The backend stores session records, rate-limit counters and demo state in process memory. It should run as a single backend instance unless these components are redesigned for shared persistence.
+
+## Continuous integration
+
+GitHub Actions runs automated checks on repository changes.
+
+The workflow:
+
+1. Sets up Python 3.12 and Node.js 22.
+2. Runs the backend test suite.
+3. Installs frontend dependencies using `npm ci`.
+4. Builds the React frontend.
+
+Workflow configuration:
+`.github/workflows/ci.yml`
+
+## Security
+
+Security-related design decisions and reporting guidance are
+documented in [SECURITY.md](SECURITY.md).
+
+The application includes:
+
+- Role-based access controls.
+- Session-based authentication.
+- Request rate limiting.
+- Input validation.
+- Security response headers.
+- Audit logging.
+- Isolated researcher simulation state.
+
+See SECURITY.md for security reporting guidance.
 
 ## Methodology and Limitations
 
