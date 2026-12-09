@@ -1,5 +1,8 @@
-import os, json, sqlite3, tempfile, threading, unittest, urllib.request, urllib.error
+import os, json, socket, sqlite3, tempfile, threading, time, unittest, urllib.request, urllib.error
+from collections import defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
+from unittest.mock import patch
 os.environ["MS_RATE"] = "100000"
 os.environ["MS_DB"] = os.path.join(tempfile.mkdtemp(), "t.db")
 import medsupply as ms
@@ -40,8 +43,12 @@ class Engine(unittest.TestCase):
         d = ms.analyze([row(1, 1, 5, 10, lead=3), row(3, 1, 5000, 10, lead=3, x=1000)], TODAY)
         self.assertEqual(d["transfers"], [])
     def test_pending_transfer_reduces_order(self):
-        d = ms.analyze([row(1, 1, 5, 10)], TODAY, proposed=[(1, 1, 100)])
+        d = ms.analyze([row(1, 1, 5, 10)], TODAY, proposed=[(3, 1, 1, 100)])
         self.assertEqual(d["procurement"][0]["order_qty"], 345)
+    def test_pending_outgoing_reduces_available_surplus(self):
+        d = ms.analyze([row(1, 1, 5, 10), row(3, 1, 600, 10, x=100)], TODAY,
+                       proposed=[(3, 2, 1, 100)])
+        self.assertEqual([(t["src"], t["dst"], t["qty"]) for t in d["transfers"]], [(3, 1, 50)])
     def test_surplus_not_double_allocated(self):
         d = ms.analyze([row(1, 1, 5, 10), row(2, 1, 5, 10), row(3, 1, 600, 10, x=50)], TODAY)   # surplus 150
         self.assertEqual(sum(t["qty"] for t in d["transfers"]), 150)
@@ -55,6 +62,169 @@ class TrustedProxy(unittest.TestCase):
         self.assertEqual(ms.client_ip("10.1.2.3", "203.0.113.4, 10.2.3.4", "10.0.0.0/8"), "203.0.113.4")
     def test_invalid_forwarded_header_falls_back_to_peer(self):
         self.assertEqual(ms.client_ip("10.1.2.3", "not-an-ip", "10.0.0.0/8"), "10.1.2.3")
+    def test_authenticated_proxy_uses_valid_forwarded_ip(self):
+        with patch.dict(os.environ, {"MS_PROXY_SECRET": "test-proxy-secret"}):
+            self.assertEqual(ms.resolve_client_ip("192.0.2.10", "2001:db8::1", "test-proxy-secret"),
+                             "2001:db8::1")
+    def test_proxy_ip_requires_configured_secret(self):
+        with patch.dict(os.environ):
+            os.environ.pop("MS_PROXY_SECRET", None)
+            self.assertEqual(ms.resolve_client_ip("192.0.2.10", "198.51.100.8", "test-proxy-secret"),
+                             "192.0.2.10")
+    def test_proxy_ip_requires_matching_supplied_secret(self):
+        with patch.dict(os.environ, {"MS_PROXY_SECRET": "test-proxy-secret"}):
+            self.assertEqual(ms.resolve_client_ip("192.0.2.10", "198.51.100.8", None), "192.0.2.10")
+            self.assertEqual(ms.resolve_client_ip("192.0.2.10", "198.51.100.8", "wrong-secret"),
+                             "192.0.2.10")
+    def test_malformed_and_chained_proxy_ips_fall_back_to_peer(self):
+        with patch.dict(os.environ, {"MS_PROXY_SECRET": "test-proxy-secret"}):
+            for value in ("not-an-ip", "198.51.100.8, 203.0.113.9"):
+                self.assertEqual(ms.resolve_client_ip("192.0.2.10", value, "test-proxy-secret"),
+                                 "192.0.2.10")
+
+class RateLimitPruning(unittest.TestCase):
+    def setUp(self):
+        self.keys = []
+        patchers = (
+            patch.object(ms, "_hits", defaultdict(list)),
+            patch.object(ms, "_hit_order", deque()),
+            patch.object(ms, "_overflow_hits", self.overflow_store()),
+            patch.object(ms, "_last_hits_prune", time.monotonic()),
+        )
+        for patcher in patchers:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+    def tearDown(self):
+        with ms._hl:
+            for key in self.keys:
+                ms._hits.pop(key, None)
+                try: ms._hit_order.remove(key)
+                except ValueError: pass
+    @staticmethod
+    def overflow_store():
+        buckets = {family: [] for family in ms._HITS_OVERFLOW_FAMILIES}
+        buckets[ms._HITS_OVERFLOW_OTHER] = []
+        return buckets
+    def key(self, suffix, family="prune-test"):
+        key = (family, self.id(), suffix)
+        self.keys.append(key)
+        return key
+    def seed(self, key, timestamps):
+        with ms._hl:
+            ms._hits[key] = list(timestamps)
+            ms._hit_order.append(key)
+    def make_cleanup_due(self):
+        with ms._hl: ms._last_hits_prune = time.monotonic() - ms._HITS_PRUNE_INTERVAL - 1
+    def test_stale_keys_are_pruned(self):
+        stale = self.key("stale")
+        self.seed(stale, [time.time() - ms._HITS_MAX_AGE - 1])
+        self.make_cleanup_due()
+        ms.limited(self.key("trigger"), 10, 60)
+        with ms._hl: self.assertNotIn(stale, ms._hits)
+    def test_recent_keys_remain_after_pruning(self):
+        recent = self.key("recent")
+        timestamp = time.time() - ms._HITS_MAX_AGE + 1
+        self.seed(recent, [timestamp])
+        self.make_cleanup_due()
+        ms.limited(self.key("trigger"), 10, 60)
+        with ms._hl: self.assertEqual(ms._hits[recent], [timestamp])
+    def test_pruning_preserves_active_rate_limit_counts(self):
+        active = self.key("active")
+        self.seed(active, [time.time() - 10])
+        self.make_cleanup_due()
+        self.assertTrue(ms.limited(active, 1, 60))
+        with ms._hl: self.assertEqual(len(ms._hits[active]), 2)
+    def test_cleanup_runs_only_when_cadence_is_due(self):
+        stale = self.key("cadence")
+        self.seed(stale, [time.time() - ms._HITS_MAX_AGE - 1])
+        with ms._hl: ms._last_hits_prune = time.monotonic()
+        ms.limited(self.key("before"), 10, 60)
+        with ms._hl: self.assertIn(stale, ms._hits)
+        self.make_cleanup_due()
+        ms.limited(self.key("after"), 10, 60)
+        with ms._hl: self.assertNotIn(stale, ms._hits)
+    def test_cleanup_examines_only_a_bounded_batch(self):
+        stale = [self.key("bounded", str(i)) for i in range(5)]
+        for key in stale: self.seed(key, [time.time() - ms._HITS_MAX_AGE - 1])
+        self.make_cleanup_due()
+        with patch.object(ms, "_HITS_PRUNE_BATCH", 2):
+            ms.limited(self.key("trigger"), 10, 60)
+        with ms._hl:
+            self.assertTrue(all(key not in ms._hits for key in stale[:2]))
+            self.assertTrue(all(key in ms._hits for key in stale[2:]))
+    def test_stale_entries_are_reclaimed_across_repeated_sweeps(self):
+        stale = [self.key("eventual", str(i)) for i in range(5)]
+        for key in stale: self.seed(key, [time.time() - ms._HITS_MAX_AGE - 1])
+        with patch.object(ms, "_HITS_PRUNE_BATCH", 2):
+            for i in range(3):
+                self.make_cleanup_due()
+                ms.limited(self.key("sweep", str(i)), 10, 60)
+        with ms._hl: self.assertTrue(all(key not in ms._hits for key in stale))
+    def test_active_entries_are_never_evicted(self):
+        active = self.key("active-boundary")
+        original = [time.time() - ms._HITS_MAX_AGE + 1]
+        self.seed(active, original)
+        self.make_cleanup_due()
+        with patch.object(ms, "_HITS_PRUNE_BATCH", 1):
+            ms.limited(self.key("trigger"), 10, 60)
+        with ms._hl: self.assertEqual(ms._hits[active], original)
+    def test_global_key_cap_routes_new_keys_to_overflow(self):
+        keys = [self.key("cap", str(i)) for i in range(3)]
+        with patch.object(ms, "_HITS_MAX_KEYS", 2):
+            for key in keys: ms.limited(key, 100, 60)
+        with ms._hl:
+            self.assertEqual(len(ms._hits), 2)
+            self.assertEqual(set(ms._hits), set(keys[:2]))
+            self.assertNotIn(keys[2], ms._hits)
+            self.assertEqual(len(ms._overflow_hits[ms._HITS_OVERFLOW_OTHER]), 1)
+    def test_overflow_requests_are_throttled(self):
+        keys = [self.key(str(i), "login") for i in range(5)]
+        with patch.object(ms, "_HITS_MAX_KEYS", 1), patch.object(ms, "_HITS_OVERFLOW_LIMIT", 2):
+            self.assertFalse(ms.limited(keys[0], 5, 60))
+            outcomes = [ms.limited(key, 5, 60) for key in keys[1:]]
+        self.assertEqual(outcomes, [False, False, True, True])
+    def test_signup_overflow_uses_3600_second_window_and_bounded_history(self):
+        clock = [10_000.0]
+        existing = self.key("signup-existing", "signup")
+        within_window = [self.key(str(i), "signup") for i in range(3)]
+        after_window = self.key("after-window", "signup")
+        with patch.object(ms.time, "time", side_effect=lambda: clock[0]):
+            with patch.object(ms, "_HITS_MAX_KEYS", 1), patch.object(ms, "_HITS_OVERFLOW_LIMIT", 2):
+                self.assertFalse(ms.limited(existing, 5, 3600))
+                outcomes = []
+                for key in within_window:
+                    clock[0] += 1
+                    outcomes.append(ms.limited(key, 5, 3600))
+                self.assertEqual(outcomes, [False, False, True])
+
+                clock[0] += 3601
+                self.assertFalse(ms.limited(after_window, 5, 3600))
+
+                for i in range(12):
+                    clock[0] += 1
+                    ms.limited(self.key(f"bounded-{i}", "signup"), 5, 3600)
+                with ms._hl:
+                    history = ms._overflow_hits["signup"]
+                    self.assertLessEqual(len(history), 3)
+                    self.assertTrue(all(clock[0] - timestamp < 3600 for timestamp in history))
+    def test_per_key_limits_are_unchanged_below_the_cap(self):
+        first, second = self.key("first"), self.key("second")
+        with patch.object(ms, "_HITS_MAX_KEYS", 2):
+            self.assertEqual([ms.limited(first, 2, 60) for _ in range(3)], [False, False, True])
+            self.assertFalse(ms.limited(second, 2, 60))
+    def test_concurrent_limited_calls_are_safe(self):
+        key = self.key("concurrent")
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(lambda _: [ms.limited(key, 1000, 60) for _ in range(25)], range(8)))
+        with ms._hl: self.assertEqual(len(ms._hits[key]), 200)
+        keys = [self.key("concurrent-new", str(i)) for i in range(40)]
+        with patch.object(ms, "_HITS_MAX_KEYS", 10):
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                outcomes = list(pool.map(lambda item: ms.limited(item, 1000, 60), keys))
+        with ms._hl:
+            self.assertEqual(len(ms._hits), 10)
+            self.assertTrue(any(outcomes))
+            self.assertLessEqual(len(ms._overflow_hits[ms._HITS_OVERFLOW_OTHER]), ms._HITS_OVERFLOW_LIMIT + 1)
 
 class Api(unittest.TestCase):
     @classmethod
@@ -66,21 +236,37 @@ class Api(unittest.TestCase):
         threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
     @classmethod
     def tearDownClass(cls): cls.srv.shutdown()
-    def call(self, m, p, b=None, ck=None, hdr=True):
+    def call(self, m, p, b=None, ck=None, hdr=True, extra_headers=None):
         h = {"Content-Type": "application/json"}
         if hdr: h["X-Requested-With"] = "ms"
         if ck: h["Cookie"] = ck
+        if extra_headers: h.update(extra_headers)
         rq = urllib.request.Request(f"http://127.0.0.1:{self.port}{p}", method=m, headers=h, data=json.dumps(b).encode() if b is not None else None)
         try: r = urllib.request.urlopen(rq)
         except urllib.error.HTTPError as e: r = e
         raw = r.read()
         try: return r.status, json.loads(raw), r.headers
         except ValueError: return r.status, raw, r.headers
+    def raw_status(self, content_length, body=b"", port=None, close_write=False, version="1.0", headers=()):
+        s = socket.create_connection(("127.0.0.1", port or self.port), timeout=2)
+        s.settimeout(2)
+        try:
+            lengths = () if content_length is None else content_length if isinstance(content_length, tuple) else (content_length,)
+            request = (f"POST /api/signup HTTP/{version}\r\nHost: 127.0.0.1\r\n"
+                       f"X-Requested-With: ms\r\n" +
+                       "".join(f"Content-Length: {length}\r\n" for length in lengths) +
+                       "".join(f"{name}: {value}\r\n" for name, value in headers) + "\r\n").encode() + body
+            s.sendall(request)
+            if close_write: s.shutdown(socket.SHUT_WR)
+            return s.recv(1024).split(b"\r\n", 1)[0]
+        finally: s.close()
     _cks = {}
     def login(self, u):
         if u in Api._cks: return Api._cks[u]
         s, _, h = self.call("POST", "/api/login", {"username": u, "password": PW}); self.assertEqual(s, 200)
         Api._cks[u] = h["Set-Cookie"].split(";")[0]; return Api._cks[u]
+    def clear_demo(self, ck):
+        ms._DEMO.pop(ck.split("=", 1)[1], None)
     def setup_scenario(self):
         with ms.conn() as c:
             c.execute("UPDATE medicines SET lead_days=10 WHERE id=1")
@@ -91,10 +277,188 @@ class Api(unittest.TestCase):
                           (f, 1, q, (TODAY + timedelta(days=300)).isoformat(), safety))
             c.execute("DELETE FROM transfers")
         ms.VER[0] += 1
+    def setup_transfer_capacity(self):
+        self.setup_scenario()
+        with ms.conn() as c:
+            c.execute("UPDATE facilities SET x=0,y=0 WHERE id=1")
+            c.execute("UPDATE facilities SET x=50,y=0 WHERE id=2")
+            c.execute("UPDATE facilities SET x=100,y=0 WHERE id=3")
+            for f, qty in ((1, 150), (2, 160), (3, 950)):
+                c.execute("UPDATE inventory SET qty=?,expiry=?,safety=50,rate=10 WHERE facility_id=? AND medicine_id=1",
+                          (qty, (TODAY + timedelta(days=300)).isoformat(), f))
+        ms.VER[0] += 1
     def inv_id(self, f, m=1):
         with ms.conn() as c: return c.execute("SELECT id FROM inventory WHERE facility_id=? AND medicine_id=?", (f, m)).fetchone()[0]
 
     # ---- security ----
+    def test_s17_negative_content_length_rejected(self):
+        self.assertEqual(self.raw_status("-1"), b"HTTP/1.0 400 Bad Request")
+    def test_s18_malformed_content_length_rejected(self):
+        self.assertEqual(self.raw_status("invalid"), b"HTTP/1.0 400 Bad Request")
+    def test_s18a_duplicate_content_length_rejected(self):
+        self.assertEqual(self.raw_status(("1", "1")), b"HTTP/1.0 400 Bad Request")
+    def test_s19_oversized_content_length_rejected_before_body_read(self):
+        self.assertEqual(self.raw_status("4097"), b"HTTP/1.0 413 Request Entity Too Large")
+    def test_s20_incomplete_request_body_rejected(self):
+        self.assertEqual(self.raw_status("5", b"{}" , close_write=True), b"HTTP/1.0 400 Bad Request")
+    def test_s21_request_body_read_timeout(self):
+        srv = ms.serve(0)
+        srv.request_timeout = 0.2
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        started = time.monotonic()
+        try:
+            status = self.raw_status("4", port=srv.server_address[1])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        self.assertEqual(status, b"HTTP/1.0 408 Request Timeout")
+        self.assertLess(time.monotonic() - started, 2)
+    def test_s22_transfer_encoding_rejected_for_http11_request(self):
+        self.assertEqual(self.raw_status(None, version="1.1", headers=(("Transfer-Encoding", "chunked"),)),
+                         b"HTTP/1.0 501 Not Implemented")
+    def test_s23_expect_100_continue_rejected_without_interim_response(self):
+        self.assertEqual(self.raw_status(None, version="1.1", headers=(("Expect", "100-continue"),)),
+                         b"HTTP/1.0 417 Expectation Failed")
+    def test_s24_unsupported_expectation_rejected(self):
+        self.assertEqual(self.raw_status(None, headers=(("Expect", "something-else"),)),
+                         b"HTTP/1.0 417 Expectation Failed")
+    def test_s25_manager_cannot_access_global_example(self):
+        self.assertEqual(self.call("GET", "/api/example", ck=self.login("manager1"))[0], 403)
+    def test_s26_manager_demo_inventory_is_facility_scoped(self):
+        self.setup_scenario()
+        ck = self.login("manager1"); self.clear_demo(ck)
+        other_id, own_id = self.inv_id(2), self.inv_id(1)
+        self.assertEqual(self.call("POST", f"/api/demo/inventory/{other_id}", {"qty": 999}, ck=ck)[0], 404)
+        status, state, _ = self.call("POST", f"/api/demo/inventory/{own_id}", {"qty": 7}, ck=ck)
+        self.assertEqual(status, 200)
+        self.assertEqual(state["inv_overrides"], {str(own_id): 7})
+    def test_s27_manager_demo_transfer_requires_owned_destination(self):
+        self.setup_scenario()
+        ck = self.login("manager1"); self.clear_demo(ck)
+        self.assertEqual(self.call("POST", "/api/demo/transfers",
+                                   {"src": 3, "dst": 2, "medicine": 1, "qty": 1}, ck=ck)[0], 403)
+        status, proposal, _ = self.call("POST", "/api/demo/transfers",
+                                        {"src": 3, "dst": 1, "medicine": 1, "qty": 445}, ck=ck)
+        self.assertEqual(status, 201)
+        self.assertEqual(proposal["state"]["transfers"][0]["dst"], 1)
+    def test_s28_manager_demo_approval_requires_owned_source(self):
+        self.setup_scenario()
+        ck = self.login("manager1"); self.clear_demo(ck)
+        _, proposal, _ = self.call("POST", "/api/demo/transfers",
+                                   {"src": 3, "dst": 1, "medicine": 1, "qty": 445}, ck=ck)
+        self.assertEqual(self.call("POST", f"/api/demo/transfers/{proposal['id']}/approve", {}, ck=ck)[0], 403)
+        state = self.call("GET", "/api/demo", ck=ck)[1]
+        self.assertEqual(state["transfers"][0]["status"], "proposed")
+    def test_s29_manager_demo_procurement_is_facility_scoped(self):
+        ck = self.login("manager1"); self.clear_demo(ck)
+        self.assertEqual(self.call("POST", "/api/demo/procurement",
+                                   {"facility": 2, "medicine": 1, "status": "approved"}, ck=ck)[0], 403)
+        status, state, _ = self.call("POST", "/api/demo/procurement",
+                                     {"facility": 1, "medicine": 1, "status": "approved"}, ck=ck)
+        self.assertEqual(status, 200)
+        self.assertEqual(state["procurement"], {"1-1": "approved"})
+    def test_s30_manager_demo_response_omits_out_of_scope_state(self):
+        self.setup_scenario()
+        ck = self.login("manager1"); tok = ck.split("=", 1)[1]
+        own_id, other_id = self.inv_id(1), self.inv_id(2)
+        with ms.conn() as c:
+            own_qty = c.execute("SELECT qty FROM inventory WHERE id=?", (own_id,)).fetchone()[0]
+        ms._DEMO[tok] = {
+            "inv": {str(own_id): own_qty, str(other_id): 888},
+            "transfers": [
+                {"id": 1, "src": 3, "dst": 1, "src_name": "F3", "dst_name": "F1",
+                 "medicine": 1, "medicine_name": "M1", "qty": 5, "status": "proposed"},
+                {"id": 2, "src": 2, "dst": 3, "src_name": "F2", "dst_name": "F3",
+                 "medicine": 1, "medicine_name": "M1", "qty": 99, "status": "proposed"},
+            ],
+            "procurement": {"1-1": "approved", "2-1": "deferred"},
+            "next_id": 3,
+        }
+        state = self.call("GET", "/api/demo", ck=ck)[1]
+        self.assertEqual(state["inv_overrides"], {str(own_id): own_qty})
+        self.assertEqual([x["id"] for x in state["transfers"]], [1])
+        self.assertEqual(state["procurement"], {"1-1": "approved"})
+        with ms.conn() as c:
+            own_count = c.execute("SELECT COUNT(*) FROM inventory WHERE facility_id=1").fetchone()[0]
+            global_count = c.execute("SELECT COUNT(*) FROM inventory").fetchone()[0]
+        self.assertEqual(state["summary"]["items_tracked"], own_count)
+        self.assertGreater(global_count, own_count)
+        scoped = ms.scope(ms.recs(), 1)
+        self.assertEqual(state["summary"]["at_risk"], len(scoped["risks"]))
+        self.assertEqual(state["summary"]["expiring"], len(scoped["expiring"]))
+    def test_s31_researcher_cannot_mutate_demo_state(self):
+        self.setup_scenario()
+        ck = self.login("researcher"); tok = ck.split("=", 1)[1]
+        own_id = self.inv_id(1)
+        ms._DEMO[tok] = {"inv": {str(own_id): 12}, "transfers": [], "procurement": {}, "next_id": 1}
+        before = json.dumps(ms._DEMO[tok], sort_keys=True)
+        requests = [
+            ("POST", "/api/demo/reset", {}),
+            ("POST", f"/api/demo/inventory/{own_id}", {"qty": 20}),
+            ("POST", "/api/demo/transfers", {"src": 3, "dst": 1, "medicine": 1, "qty": 1}),
+            ("POST", "/api/demo/procurement", {"facility": 1, "medicine": 1, "status": "approved"}),
+        ]
+        for method, path, body in requests:
+            self.assertEqual(self.call(method, path, body, ck=ck)[0], 403, path)
+        self.assertEqual(json.dumps(ms._DEMO[tok], sort_keys=True), before)
+    def test_s32_admin_retains_global_demo_access(self):
+        self.setup_scenario()
+        ck = self.login("admin"); self.clear_demo(ck)
+        other_id = self.inv_id(2)
+        self.assertEqual(self.call("POST", f"/api/demo/inventory/{other_id}", {"qty": 777}, ck=ck)[0], 200)
+        self.assertEqual(self.call("POST", "/api/demo/procurement",
+                                   {"facility": 2, "medicine": 1, "status": "approved"}, ck=ck)[0], 200)
+        status, proposal, _ = self.call("POST", "/api/demo/transfers",
+                                        {"src": 3, "dst": 1, "medicine": 1, "qty": 445}, ck=ck)
+        self.assertEqual(status, 201)
+        self.assertEqual(self.call("POST", f"/api/demo/transfers/{proposal['id']}/approve", {}, ck=ck)[0], 200)
+        state = self.call("GET", "/api/demo", ck=ck)[1]
+        self.assertEqual(state["inv_overrides"][str(other_id)], 777)
+        self.assertEqual(state["procurement"]["2-1"], "approved")
+    def test_s33_rate_limiter_uses_authenticated_proxy_ip(self):
+        ck = self.login("admin")
+        observed = []
+        def capture_limit(key, limit, window):
+            if key[0] == "api": observed.append(key[1])
+            return False
+        with patch.dict(os.environ, {"MS_PROXY_SECRET": "test-proxy-secret"}):
+            with patch.object(ms, "limited", side_effect=capture_limit):
+                status, _, _ = self.call("GET", "/api/me", ck=ck, extra_headers={
+                    "X-MS-Client-IP": "198.51.100.44", "X-MS-Proxy-Secret": "test-proxy-secret",
+                })
+        self.assertEqual(status, 200)
+        self.assertEqual(observed, ["198.51.100.44"])
+    def test_s34_custom_client_ip_header_cannot_spoof_without_secret(self):
+        ck = self.login("admin")
+        observed = []
+        def capture_limit(key, limit, window):
+            if key[0] == "api": observed.append(key[1])
+            return False
+        with patch.dict(os.environ):
+            os.environ.pop("MS_PROXY_SECRET", None)
+            with patch.object(ms, "limited", side_effect=capture_limit):
+                status, _, _ = self.call("GET", "/api/me", ck=ck, extra_headers={
+                    "X-MS-Client-IP": "198.51.100.44", "X-Forwarded-For": "203.0.113.77",
+                })
+        self.assertEqual(status, 200)
+        self.assertEqual(observed, ["127.0.0.1"])
+    def test_s35_readonly_rejects_admin_login(self):
+        with patch.object(ms, "ACCESS", "readonly"), patch.object(ms, "limited", return_value=False):
+            status, _, _ = self.call("POST", "/api/login", {"username": "admin", "password": PW})
+        self.assertEqual(status, 401)
+    def test_s36_readonly_rejects_manager_login(self):
+        with patch.object(ms, "ACCESS", "readonly"), patch.object(ms, "limited", return_value=False):
+            status, _, _ = self.call("POST", "/api/login", {"username": "manager1", "password": PW})
+        self.assertEqual(status, 401)
+    def test_s37_readonly_anonymous_session_remains_available(self):
+        with patch.object(ms, "ACCESS", "readonly"):
+            status, body, headers = self.call("GET", "/api/session")
+        self.assertEqual((status, body["role"], body["visitor"]), (200, "researcher", True))
+        self.assertIn("Set-Cookie", headers)
+    def test_s38_signin_mode_allows_admin_login(self):
+        with patch.object(ms, "ACCESS", "signin"), patch.object(ms, "limited", return_value=False):
+            status, body, _ = self.call("POST", "/api/login", {"username": "admin", "password": PW})
+        self.assertEqual((status, body["role"]), (200, "admin"))
     def test_s01_unauthenticated(self):
         for m, p in (("GET", "/api/recommendations"), ("GET", "/api/inventory"), ("PATCH", "/api/inventory/1"), ("POST", "/api/transfers/1/approve"), ("GET", "/api/audit")):
             self.assertEqual(self.call(m, p, {"qty": 1} if m != "GET" else None)[0], 401, p)
@@ -146,12 +510,126 @@ class Api(unittest.TestCase):
         with ms.conn() as c:
             self.assertEqual(c.execute("SELECT status FROM transfers WHERE id=?", (tid,)).fetchone()[0], "proposed")
             self.assertEqual(c.execute("SELECT qty FROM inventory WHERE id=?", (self.inv_id(3),)).fetchone()[0], src_before)
+            approvals_before = c.execute("SELECT COUNT(*) FROM audit WHERE action='transfer_approved'").fetchone()[0]
         self.assertEqual(self.call("POST", f"/api/transfers/{tid}/approve", {}, ck=self.login("manager3"))[0], 200)   # supplying facility manager
         self.assertEqual(self.call("POST", f"/api/transfers/{tid}/approve", {}, ck=adm)[0], 409)                      # duplicate request
         with ms.conn() as c:
             self.assertEqual(c.execute("SELECT qty FROM inventory WHERE id=?", (self.inv_id(3),)).fetchone()[0], src_before - 445)
             self.assertEqual(c.execute("SELECT qty FROM inventory WHERE id=?", (self.inv_id(1),)).fetchone()[0], 450)
-            self.assertEqual(c.execute("SELECT COUNT(*) FROM audit WHERE action='transfer_approved'").fetchone()[0], 1)
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM audit WHERE action='transfer_approved'").fetchone()[0], approvals_before + 1)
+    def test_proposed_transfers_share_source_surplus_budget(self):
+        ck = self.login("admin"); self.setup_transfer_capacity()
+        first, first_body, _ = self.call("POST", "/api/transfers", {"src": 3, "dst": 1, "medicine": 1, "qty": 300}, ck=ck)
+        self.assertEqual(first, 201)
+        # The initial 500-unit surplus has 200 units left after the first proposal.
+        self.assertEqual(self.call("POST", "/api/transfers", {"src": 3, "dst": 2, "medicine": 1, "qty": 201}, ck=ck)[0], 422)
+        second, second_body, _ = self.call("POST", "/api/transfers", {"src": 3, "dst": 2, "medicine": 1, "qty": 200}, ck=ck)
+        self.assertEqual(second, 201)
+        self.assertNotEqual(first_body["id"], second_body["id"])
+        with ms.conn() as c:
+            total = c.execute("SELECT SUM(qty) FROM transfers WHERE src=3 AND medicine_id=1 AND status='proposed'").fetchone()[0]
+        self.assertEqual(total, 500)
+        self.assertEqual(self.call("POST", "/api/transfers", {"src": 3, "dst": 1, "medicine": 1, "qty": 1}, ck=ck)[0], 422)
+    def test_concurrent_proposals_cannot_reuse_source_surplus(self):
+        ck = self.login("admin"); self.setup_transfer_capacity()
+        gate = threading.Barrier(3)
+        statuses = []
+        def propose(dst):
+            gate.wait()
+            statuses.append(self.call("POST", "/api/transfers", {"src": 3, "dst": dst, "medicine": 1, "qty": 300}, ck=ck)[0])
+        workers = [threading.Thread(target=propose, args=(dst,)) for dst in (1, 2)]
+        for worker in workers: worker.start()
+        gate.wait()
+        for worker in workers: worker.join()
+        self.assertCountEqual(statuses, [201, 422])
+        with ms.conn() as c:
+            total = c.execute("SELECT COALESCE(SUM(qty),0) FROM transfers WHERE src=3 AND medicine_id=1 AND status='proposed'").fetchone()[0]
+        self.assertLessEqual(total, 500)
+    def test_approval_rejects_cumulative_outgoing_below_target(self):
+        ck = self.login("admin"); self.setup_transfer_capacity()
+        _, first, _ = self.call("POST", "/api/transfers", {"src": 3, "dst": 1, "medicine": 1, "qty": 300}, ck=ck)
+        _, second, _ = self.call("POST", "/api/transfers", {"src": 3, "dst": 2, "medicine": 1, "qty": 200}, ck=ck)
+        self.assertIsNotNone(first.get("id")); self.assertIsNotNone(second.get("id"))
+        # Inventory changed after proposal: source can cover safety stock but not target plus all commitments.
+        self.assertEqual(self.call("PATCH", f"/api/inventory/{self.inv_id(3)}", {"qty": 900}, ck=ck)[0], 200)
+        with ms.conn() as c:
+            approvals_before = c.execute("SELECT COUNT(*) FROM audit WHERE action='transfer_approved'").fetchone()[0]
+        status, body, _ = self.call("POST", f"/api/transfers/{first['id']}/approve", {}, ck=ck)
+        self.assertEqual(status, 422)
+        self.assertIn("target stock", body["error"])
+        with ms.conn() as c:
+            self.assertEqual(c.execute("SELECT qty FROM inventory WHERE facility_id=3 AND medicine_id=1").fetchone()[0], 900)
+            self.assertEqual(c.execute("SELECT status FROM transfers WHERE id=?", (first["id"],)).fetchone()[0], "proposed")
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM audit WHERE action='transfer_approved'").fetchone()[0], approvals_before)
+    def test_approval_rejects_when_source_expiry_margin_fails(self):
+        ck = self.login("admin"); self.setup_scenario()
+        _, proposal, _ = self.call("POST", "/api/transfers", {"src": 3, "dst": 1, "medicine": 1, "qty": 300}, ck=ck)
+        with ms.conn() as c:
+            c.execute("UPDATE inventory SET expiry=? WHERE facility_id=3 AND medicine_id=1",
+                      ((TODAY + timedelta(days=15)).isoformat(),))
+        ms.VER[0] += 1
+        self.assertEqual(self.call("POST", f"/api/transfers/{proposal['id']}/approve", {}, ck=ck)[0], 422)
+        with ms.conn() as c:
+            self.assertEqual(c.execute("SELECT status FROM transfers WHERE id=?", (proposal["id"],)).fetchone()[0], "proposed")
+    def test_approval_rejects_quantity_unusable_before_expiry(self):
+        ck = self.login("admin"); self.setup_scenario()
+        _, proposal, _ = self.call("POST", "/api/transfers", {"src": 3, "dst": 1, "medicine": 1, "qty": 300}, ck=ck)
+        with ms.conn() as c:
+            c.execute("UPDATE inventory SET expiry=? WHERE facility_id=3 AND medicine_id=1",
+                      ((TODAY + timedelta(days=20)).isoformat(),))
+        ms.VER[0] += 1
+        self.assertEqual(self.call("POST", f"/api/transfers/{proposal['id']}/approve", {}, ck=ck)[0], 422)
+        with ms.conn() as c:
+            self.assertEqual(c.execute("SELECT status FROM transfers WHERE id=?", (proposal["id"],)).fetchone()[0], "proposed")
+    def test_approval_rejects_when_destination_need_disappears(self):
+        ck = self.login("admin"); self.setup_scenario()
+        _, proposal, _ = self.call("POST", "/api/transfers", {"src": 3, "dst": 1, "medicine": 1, "qty": 300}, ck=ck)
+        with ms.conn() as c:
+            c.execute("UPDATE inventory SET qty=500 WHERE facility_id=1 AND medicine_id=1")
+        ms.VER[0] += 1
+        self.assertEqual(self.call("POST", f"/api/transfers/{proposal['id']}/approve", {}, ck=ck)[0], 422)
+        with ms.conn() as c:
+            self.assertEqual(c.execute("SELECT status FROM transfers WHERE id=?", (proposal["id"],)).fetchone()[0], "proposed")
+            self.assertEqual(c.execute("SELECT qty FROM inventory WHERE facility_id=1 AND medicine_id=1").fetchone()[0], 500)
+    def test_approval_accepts_valid_partial_proposal(self):
+        ck = self.login("admin"); self.setup_scenario()
+        _, proposal, _ = self.call("POST", "/api/transfers", {"src": 3, "dst": 1, "medicine": 1, "qty": 300}, ck=ck)
+        with ms.conn() as c:
+            approvals_before = c.execute("SELECT COUNT(*) FROM audit WHERE action='transfer_approved'").fetchone()[0]
+        self.assertEqual(self.call("POST", f"/api/transfers/{proposal['id']}/approve", {}, ck=ck)[0], 200)
+        with ms.conn() as c:
+            self.assertEqual(c.execute("SELECT qty FROM inventory WHERE facility_id=3 AND medicine_id=1").fetchone()[0], 4700)
+            self.assertEqual(c.execute("SELECT qty FROM inventory WHERE facility_id=1 AND medicine_id=1").fetchone()[0], 305)
+            self.assertEqual(c.execute("SELECT status FROM transfers WHERE id=?", (proposal["id"],)).fetchone()[0], "executed")
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM audit WHERE action='transfer_approved'").fetchone()[0], approvals_before + 1)
+    def test_approval_revalidates_against_other_pending_incoming_transfers(self):
+        ck = self.login("admin"); self.setup_scenario()
+        _, proposal, _ = self.call("POST", "/api/transfers", {"src": 3, "dst": 1, "medicine": 1, "qty": 400}, ck=ck)
+        with ms.conn() as c:
+            c.execute("UPDATE inventory SET qty=600 WHERE facility_id=2 AND medicine_id=1")
+            user_id = c.execute("SELECT id FROM users WHERE username='admin'").fetchone()[0]
+            c.execute("INSERT INTO transfers(src,dst,medicine_id,qty,status,created_by) VALUES(2,1,1,100,'proposed',?)",
+                      (user_id,))
+        ms.VER[0] += 1
+        self.assertEqual(self.call("POST", f"/api/transfers/{proposal['id']}/approve", {}, ck=ck)[0], 422)
+        with ms.conn() as c:
+            self.assertEqual(c.execute("SELECT status FROM transfers WHERE id=?", (proposal["id"],)).fetchone()[0], "proposed")
+    def test_two_pending_transfers_from_source_can_both_be_approved(self):
+        ck = self.login("admin"); self.setup_transfer_capacity()
+        status1, first, _ = self.call("POST", "/api/transfers", {"src": 3, "dst": 1, "medicine": 1, "qty": 300}, ck=ck)
+        status2, second, _ = self.call("POST", "/api/transfers", {"src": 3, "dst": 2, "medicine": 1, "qty": 200}, ck=ck)
+        self.assertEqual((status1, status2), (201, 201))
+
+        self.assertEqual(self.call("POST", f"/api/transfers/{first['id']}/approve", {}, ck=ck)[0], 200)
+        self.assertEqual(self.call("POST", f"/api/transfers/{second['id']}/approve", {}, ck=ck)[0], 200)
+
+        with ms.conn() as c:
+            statuses = c.execute("SELECT id,status FROM transfers WHERE id IN (?,?) ORDER BY id", (first["id"], second["id"])).fetchall()
+            source = c.execute("SELECT qty,rate,safety FROM inventory WHERE facility_id=3 AND medicine_id=1").fetchone()
+        self.assertEqual([status for _, status in statuses], ["executed", "executed"])
+        self.assertEqual(source[0], 950 - 300 - 200)
+        target = source[1] * (10 + ms.TARGET_DAYS) + source[2]
+        self.assertGreaterEqual(source[0], target)
     def test_s09_audit_immutable(self):
         ck = self.login("admin")
         for m in ("PATCH", "PUT", "DELETE", "POST"): self.assertEqual(self.call(m, "/api/audit", {"x": 1}, ck=ck)[0], 405, m)
@@ -206,6 +684,20 @@ class Api(unittest.TestCase):
         f = self.call("GET", "/api/forecast?facility=1&medicine=1", ck=mgr)[1]; self.assertEqual(len(f["projected"]), 31); self.assertEqual(f["qty"], 5)
         ids = {x["id"] for x in self.call("GET", "/api/map", ck=mgr)[1]["facilities"]}; self.assertIn(1, ids); self.assertNotIn(2, ids)
         self.assertEqual(self.call("GET", "/api/forecast?facility=1", ck=mgr)[0], 422)
+    def test_s39_manager_map_excludes_partner_routes_and_totals(self):
+        mgr = self.login("manager1"); self.setup_scenario()
+        map_data = {"risks": [{"facility": f} for f in (1, 2, 3, 4)], "transfers": [
+            {"src": 2, "dst": 1, "qty": 5, "medicine_name": "Medicine 1"},
+            {"src": 1, "dst": 3, "qty": 7, "medicine_name": "Medicine 1"},
+            {"src": 2, "dst": 3, "qty": 11, "medicine_name": "Medicine 1"},
+        ]}
+        with patch.object(ms, "recs", return_value=map_data):
+            status, response, _ = self.call("GET", "/api/map", ck=mgr)
+        self.assertEqual(status, 200)
+        self.assertEqual({f["id"] for f in response["facilities"]}, {1, 2, 3})
+        self.assertEqual({(link["src"], link["dst"]) for link in response["links"]}, {(2, 1), (1, 3)})
+        partner = next(f for f in response["facilities"] if f["id"] == 2)
+        self.assertEqual(partner["surplus_units"], 5)
     def test_i05_ai_recommendations_are_grounded(self):
         ck = self.login("admin"); self.setup_scenario()
         r = self.call("GET", "/api/ai?category=transfer&limit=25", ck=ck)[1]; self.assertTrue(r["items"])
@@ -233,6 +725,7 @@ class Api(unittest.TestCase):
         mgr = self.call("GET", "/api/recommendations?section=risks&facility=1", ck=self.login("manager2"))[1]
         self.assertTrue(all(x["facility"] == 2 for x in mgr["items"]))   # a manager cannot widen scope
     def test_i04_worked_example_from_problem_statement(self):
+        self.assertEqual(self.call("GET", "/api/example", ck=self.login("admin"))[0], 200)
         e = self.call("GET", "/api/example", ck=self.login("researcher"))[1]
         x = [i["qty"] for i in e["inventory"] if i["medicine_name"] == "Medicine X"]; self.assertEqual(x, [5, 100, 20])
         a = next(r for r in e["risks"] if r["facility_name"] == "Facility A" and r["medicine_name"] == "Medicine X")

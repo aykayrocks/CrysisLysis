@@ -139,6 +139,8 @@ BACKEND_URL=https://crysislysis-production.up.railway.app
 
 Use the HTTPS origin of the deployed backend, without an API path, credentials, query string or fragment.
 
+For per-client rate limiting through Vercel, configure `MS_PROXY_SECRET` as the same long, random server-side secret in both Vercel and Railway. Do not commit the real value or expose it to client-side code. Vercel forwards its client-IP header with this authenticated secret; if authentication is unavailable or the IP is invalid, Railway falls back to the network peer IP.
+
 The backend uses SQLite and requires persistent storage mounted at `/data`, with:
 
 ```text

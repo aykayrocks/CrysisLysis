@@ -1,7 +1,7 @@
 """CrysisLysis backend: stockout, expiry, redistribution and procurement engine plus a secure API.
 Standard library only (no third-party dependencies). All data is synthetic."""
-import os, re, io, csv, itertools, sqlite3, json, hashlib, hmac, secrets, time, math, random, threading, queue, contextlib, sys, ipaddress
-from collections import defaultdict
+import os, re, io, csv, itertools, sqlite3, json, hashlib, hmac, secrets, time, math, random, threading, queue, contextlib, sys, ipaddress, socket
+from collections import defaultdict, deque
 from datetime import date, timedelta
 from http.cookies import SimpleCookie
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -109,16 +109,18 @@ def seed(n_fac=500, n_med=100, per=8, weeks=104, rs=7, password=None):
 def uf(n): return f"{n} unit" + ("" if n == 1 else "s")
 
 def analyze(rows, today, proposed=()):
-    """rows: dicts f,fn,m,mn,qty,expiry,safety,rate,lead,x,y. proposed: [(dst, medicine, qty)] pending transfers."""
-    pend = defaultdict(int)
-    for d, m, q in proposed: pend[(d, m)] += q
+    """rows: dicts f,fn,m,mn,qty,expiry,safety,rate,lead,x,y. proposed: [(src, dst, medicine, qty)] pending transfers."""
+    incoming, outgoing = defaultdict(int), defaultdict(int)
+    for src, dst, m, q in proposed:
+        incoming[(dst, m)] += q
+        outgoing[(src, m)] += q
     risks, expiring, surplus = [], [], defaultdict(list)
     for r in rows:
         r["cover"] = r["qty"] / r["rate"] if r["rate"] > 0 else math.inf
         r["target"] = r["rate"] * (r["lead"] + TARGET_DAYS) + r["safety"]
         r["days_exp"] = (date.fromisoformat(r["expiry"]) - today).days
         if r["rate"] > 0 and r["cover"] < r["lead"] + HORIZON: risks.append(r)
-        sur = int(r["qty"] - r["target"])
+        sur = int(r["qty"] - r["target"] - outgoing[(r["f"], r["m"])])
         if sur > 0 and r["days_exp"] > 0: surplus[r["m"]].append([r, sur])
         if r["days_exp"] <= EXPIRY_WINDOW:
             waste = max(0, math.ceil(r["qty"] - r["rate"] * max(0, r["days_exp"])))
@@ -130,7 +132,7 @@ def analyze(rows, today, proposed=()):
     for r in risks: rm[r["m"]] += 1
     transfers, procurement, out_risks = [], [], []
     for r in sorted(risks, key=lambda r: r["cover"]):
-        need = max(0, math.ceil(r["target"] - r["qty"]) - pend[(r["f"], r["m"])]); got = 0; t0 = len(transfers)
+        need = max(0, math.ceil(r["target"] - r["qty"]) - incoming[(r["f"], r["m"])]); got = 0; t0 = len(transfers)
         for s in sorted(surplus.get(r["m"], []), key=lambda s: (s[0]["x"] - r["x"]) ** 2 + (s[0]["y"] - r["y"]) ** 2):
             src = s[0]
             if need <= 0: break
@@ -156,10 +158,10 @@ def analyze(rows, today, proposed=()):
                               daily_use=round(r["rate"], 2), cover_days=round(r["cover"], 1), lead_days=r["lead"], explanation=why, action=action, cover_after=round((r["qty"] + got + max(need, 0)) / r["rate"], 1)))
         if need > 0 or got > 0:
             procurement.append(dict(facility=r["f"], facility_name=r["fn"], medicine=r["m"], medicine_name=r["mn"], order_qty=need,
-                                    covered_by_transfers=got, lead_days=r["lead"], on_hand=r["qty"], pending=pend[(r["f"], r["m"])],
+                                    covered_by_transfers=got, lead_days=r["lead"], on_hand=r["qty"], pending=incoming[(r["f"], r["m"])],
                                     demand=round(r["rate"] * (r["lead"] + TARGET_DAYS)), urgency="Critical" if r["cover"] < r["lead"] else "High",
                                     why=f"Expected use over the {r['lead']}-day lead time plus {TARGET_DAYS} days is {uf(round(r['rate'] * (r['lead'] + TARGET_DAYS)))}, plus {uf(r['safety'])} of safety stock. "
-                                        f"On hand: {uf(r['qty'])}. Incoming transfers: {uf(got + pend[(r['f'], r['m'])])}. Remaining to order: {uf(max(need, 0))}."))
+                                        f"On hand: {uf(r['qty'])}. Incoming transfers: {uf(got + incoming[(r['f'], r['m'])])}. Remaining to order: {uf(max(need, 0))}."))
     return dict(risks=out_risks, expiring=sorted(expiring, key=lambda e: e["days_left"]), transfers=transfers, procurement=procurement)
 
 def scope(d, want=None, term=""):
@@ -225,7 +227,7 @@ def recs():
         t = time.perf_counter()
         with conn() as c:
             rows = [dict(x) for x in c.execute(SQL_ROWS)]
-            prop = [(x["dst"], x["medicine_id"], x["qty"]) for x in c.execute("SELECT dst,medicine_id,qty FROM transfers WHERE status='proposed'")]
+            prop = [tuple(x) for x in c.execute("SELECT src,dst,medicine_id,qty FROM transfers WHERE status='proposed'")]
             d = analyze(rows, date.today(), prop)
             audit(c, None, "recommendations_generated", {k: len(v) for k, v in d.items()})
         _cache.update(v=VER[0], d=d); STATS["computes"] += 1; STATS["last_ms"] = round((time.perf_counter() - t) * 1000, 1)
@@ -269,10 +271,40 @@ class HttpErr(Exception):
     def __init__(s, code, msg): s.code, s.msg = code, msg
 
 SESS, _hits, _hl, _DEMO = {}, defaultdict(list), threading.Lock(), {}
+_HITS_PRUNE_INTERVAL, _HITS_MAX_AGE = 300, 3600
+_HITS_PRUNE_BATCH, _HITS_MAX_KEYS = 256, 10000
+_HITS_OVERFLOW_LIMIT = 5
+_HITS_OVERFLOW_FAMILIES = ("api", "login", "loginip", "signup", "sess")
+_HITS_OVERFLOW_OTHER = object()
+_hit_order = deque()
+_overflow_hits = {family: [] for family in _HITS_OVERFLOW_FAMILIES}
+_overflow_hits[_HITS_OVERFLOW_OTHER] = []
+_last_hits_prune = time.monotonic()
 def limited(key, n, win):
+    global _last_hits_prune
     now = time.time()
     with _hl:
-        h = [t for t in _hits[key] if now - t < win]; h.append(now); _hits[key] = h
+        monotonic_now = time.monotonic()
+        if monotonic_now - _last_hits_prune >= _HITS_PRUNE_INTERVAL:
+            for _ in range(min(_HITS_PRUNE_BATCH, len(_hit_order))):
+                old_key = _hit_order.popleft()
+                timestamps = _hits.get(old_key)
+                if timestamps and now - max(timestamps) <= _HITS_MAX_AGE:
+                    _hit_order.append(old_key)
+                else:
+                    _hits.pop(old_key, None)
+            _last_hits_prune = monotonic_now
+        if key not in _hits and len(_hits) >= _HITS_MAX_KEYS:
+            family = key[0] if isinstance(key, tuple) and key and key[0] in _overflow_hits else _HITS_OVERFLOW_OTHER
+            overflow = _overflow_hits[family]
+            recent = sum(now - t < win for t in overflow)
+            overflow[:] = [t for t in overflow if now - t < _HITS_MAX_AGE]
+            overflow.append(now)
+            if len(overflow) > _HITS_OVERFLOW_LIMIT + 1:
+                del overflow[:-(_HITS_OVERFLOW_LIMIT + 1)]
+            return recent >= min(n, _HITS_OVERFLOW_LIMIT)
+        if key not in _hits: _hit_order.append(key)
+        h = [t for t in _hits.get(key, ()) if now - t < win]; h.append(now); _hits[key] = h
         return len(h) > n
 
 def client_ip(peer, forwarded_for=None, trusted_proxies=None):
@@ -294,6 +326,14 @@ def client_ip(peer, forwarded_for=None, trusted_proxies=None):
         if not is_trusted(current): break
         current = address
     return str(current)
+
+def resolve_client_ip(peer, forwarded_ip=None, supplied_secret=None):
+    configured_secret = os.environ.get("MS_PROXY_SECRET", "")
+    if configured_secret and supplied_secret and hmac.compare_digest(
+            configured_secret.encode("utf-8"), supplied_secret.encode("utf-8")):
+        try: return str(ipaddress.ip_address(forwarded_ip))
+        except (TypeError, ValueError): pass
+    return client_ip(peer)
 
 def need_int(b, k, lo=0, hi=10**6):
     v = b.get(k)
@@ -321,7 +361,7 @@ def new_session(uid, visitor=False):
 def _demo_get(tok):
     return _DEMO.setdefault(tok, {"inv": {}, "transfers": [], "procurement": {}, "next_id": 1})
 
-def _demo_summary(st):
+def _demo_summary(st, facility_id=None):
     if not st["inv"] and not st["transfers"]:
         R = recs()
         with conn() as c: ic = c.execute("SELECT COUNT(*) FROM inventory").fetchone()[0]
@@ -329,13 +369,17 @@ def _demo_summary(st):
         with conn() as c:
             rows = [dict(x) for x in c.execute("""SELECT i.id,i.facility_id f,f.name fn,i.medicine_id m,md.name mn,i.qty,i.expiry,i.safety,i.rate,md.lead_days lead,f.x,f.y
                 FROM inventory i JOIN facilities f ON f.id=i.facility_id JOIN medicines md ON md.id=i.medicine_id""")]
-            prop = [(x[0], x[1], x[2]) for x in c.execute("SELECT dst,medicine_id,qty FROM transfers WHERE status='proposed'")]
+            prop = [tuple(x) for x in c.execute("SELECT src,dst,medicine_id,qty FROM transfers WHERE status='proposed'")]
         for r in rows:
             ov = st["inv"].get(str(r["id"]))
             if ov is not None: r["qty"] = ov
         for t in st["transfers"]:
-            if t["status"] == "proposed": prop.append((t["dst"], t["medicine"], t["qty"]))
+            if t["status"] == "proposed": prop.append((t["src"], t["dst"], t["medicine"], t["qty"]))
         R = analyze(rows, date.today(), prop); ic = len(rows)
+    if facility_id is not None:
+        R = scope(R, facility_id)
+        with conn() as c:
+            ic = c.execute("SELECT COUNT(*) FROM inventory WHERE facility_id=?", (facility_id,)).fetchone()[0]
     summary = dict(items_tracked=ic, at_risk=len(R["risks"]), expiring=len(R["expiring"]),
                    waste_units=sum(x["at_risk_of_waste"] for x in R["expiring"]), transfers=len(R["transfers"]),
                    units_moved=sum(x["qty"] for x in R["transfers"]), procurement_units=sum(x["order_qty"] for x in R["procurement"]),
@@ -343,15 +387,26 @@ def _demo_summary(st):
                    expiry_buckets=[sum(1 for x in R["expiring"] if lo <= x["days_left"] <= hi) for lo, hi in ((-9999, 0), (1, 14), (15, 30), (31, 45), (46, 60))])
     return summary, R
 
-def _demo_payload(tok):
+def _demo_payload(tok, facility_id=None):
     st = _DEMO.get(tok) or {"inv": {}, "transfers": [], "procurement": {}, "next_id": 1}
-    summary, _ = _demo_summary(st)
-    active = bool(st["inv"] or st["transfers"] or st["procurement"])
-    return {"active": active, "inv_overrides": st["inv"], "transfers": st["transfers"], "procurement": st["procurement"], "summary": summary}
+    summary, _ = _demo_summary(st, facility_id)
+    inv, transfers, procurement = st["inv"], st["transfers"], st["procurement"]
+    if facility_id is not None:
+        with conn() as c:
+            inventory_ids = {str(r[0]) for r in c.execute("SELECT id FROM inventory WHERE facility_id=?", (facility_id,))}
+        inv = {k: v for k, v in inv.items() if k in inventory_ids}
+        transfers = [t for t in transfers if facility_id in (t["src"], t["dst"])]
+        procurement = {k: v for k, v in procurement.items() if k.startswith(f"{facility_id}-")}
+    active = bool(inv or transfers or procurement)
+    return {"active": active, "inv_overrides": inv, "transfers": transfers, "procurement": procurement, "summary": summary}
 
 class H(BaseHTTPRequestHandler):
     server_version, sys_version = "ms", ""
     def log_message(self, *a): pass
+    def handle_expect_100(self):
+        self.close_connection = True
+        self.send_error(417, "Expectation failed.")
+        return False
     def send(self, code, obj, ctype="application/json", extra=()):
         b = obj if isinstance(obj, bytes) else json.dumps(obj).encode()
         self.send_response(code); self.send_header("Content-Type", ctype); self.send_header("Content-Length", str(len(b)))
@@ -375,7 +430,14 @@ class H(BaseHTTPRequestHandler):
         return u
 
     def dispatch(self):
-        u = urlparse(self.path); path, m = u.path, self.command
+        m = self.command
+        if self.headers.get_all("Expect", []):
+            self.close_connection = True
+            raise HttpErr(417, "Expectation failed.")
+        if m != "GET" and self.headers.get_all("Transfer-Encoding", []):
+            self.close_connection = True
+            raise HttpErr(501, "Transfer-Encoding is not supported.")
+        u = urlparse(self.path); path = u.path
         q = {k: v[0] for k, v in parse_qs(u.query).items()}
         if m == "GET" and path == "/": return self.send(200, INDEX, "text/html; charset=utf-8")
         if m == "GET" and path.startswith("/static/"):
@@ -384,15 +446,25 @@ class H(BaseHTTPRequestHandler):
             with open(full, "rb") as fh: return self.send(200, fh.read(), TYPES.get(os.path.splitext(full)[1], "application/octet-stream"))
         if not path.startswith("/api/"): raise HttpErr(404, "Not found.")
         if m == "OPTIONS": raise HttpErr(405, "Method not allowed.")
-        ip = client_ip(self.client_address[0], self.headers.get("X-Forwarded-For"))
+        ip = resolve_client_ip(self.client_address[0], self.headers.get("X-MS-Client-IP"),
+                                self.headers.get("X-MS-Proxy-Secret"))
         if limited(("api", ip), int(os.environ.get("MS_RATE", 1200)), 60): raise HttpErr(429, "Too many requests. Please wait a minute.")
         body = {}
         if m != "GET":
             if self.headers.get("X-Requested-With") != "ms": raise HttpErr(403, "Missing request header.")
-            n = int(self.headers.get("Content-Length") or 0)
+            lengths = self.headers.get_all("Content-Length", [])
+            if len(lengths) > 1 or (lengths and not re.fullmatch(r"[0-9]+", lengths[0])):
+                raise HttpErr(400, "Invalid Content-Length.")
+            try: n = int(lengths[0]) if lengths else 0
+            except ValueError: raise HttpErr(400, "Invalid Content-Length.")
             if n > 4096: raise HttpErr(413, "Request too large.")
             if n:
-                try: body = json.loads(self.rfile.read(n))
+                try: data = self.rfile.read(n)
+                except (socket.timeout, TimeoutError):
+                    self.close_connection = True
+                    raise HttpErr(408, "Request body timed out.")
+                if len(data) != n: raise HttpErr(400, "Incomplete request body.")
+                try: body = json.loads(data)
                 except ValueError: raise HttpErr(400, "Invalid JSON.")
                 if not isinstance(body, dict): raise HttpErr(400, "Invalid JSON.")
         if (m, path) == ("POST", "/api/login"):
@@ -401,7 +473,7 @@ class H(BaseHTTPRequestHandler):
                 raise HttpErr(429, "Too many sign-in attempts. Wait a minute and try again.")
             with conn() as c:
                 r = c.execute("SELECT * FROM users WHERE username=?", (name,)).fetchone()
-                ok = bool(r) and check_pw(pw, r["pw"])
+                ok = bool(r) and not (ACCESS == "readonly" and r["role"] in ("admin", "manager")) and check_pw(pw, r["pw"])
                 audit(c, r["id"] if r else None, "login_ok" if ok else "login_failed", {"username": name})
             if not ok: raise HttpErr(401, "Incorrect username or password.")
             ck = new_session(r["id"])
@@ -434,8 +506,9 @@ class H(BaseHTTPRequestHandler):
         if path.startswith("/api/demo"):
             tok_c = SimpleCookie(self.headers.get("Cookie", "")).get("sid")
             tok = tok_c.value if tok_c else ""
-            if (m, path) == ("GET", "/api/demo"): return self.send(200, _demo_payload(tok))
-            if (m, path) == ("POST", "/api/demo/reset"): _DEMO.pop(tok, None); return self.send(200, _demo_payload(tok))
+            if role == "researcher" and m != "GET": raise HttpErr(403, "Read-only account.")
+            if (m, path) == ("GET", "/api/demo"): return self.send(200, _demo_payload(tok, fac))
+            if (m, path) == ("POST", "/api/demo/reset"): _DEMO.pop(tok, None); return self.send(200, _demo_payload(tok, fac))
             if m == "POST" and path.startswith("/api/demo/inventory/"):
                 try: iid = int(path.rsplit("/", 1)[1])
                 except ValueError: raise HttpErr(404, "Not found.")
@@ -444,22 +517,24 @@ class H(BaseHTTPRequestHandler):
                     r = c.execute("SELECT id,facility_id FROM inventory WHERE id=?", (iid,)).fetchone()
                     if not r or (fac is not None and r["facility_id"] != fac): raise HttpErr(404, "Record not found.")
                 st = _demo_get(tok); st["inv"][str(iid)] = qty
-                return self.send(200, _demo_payload(tok))
+                return self.send(200, _demo_payload(tok, fac))
             if (m, path) == ("POST", "/api/demo/transfers"):
                 src, dst, med, qty = (need_int(body, k, 1, 10**6) for k in ("src", "dst", "medicine", "qty"))
-                st = _demo_get(tok); _, R = _demo_summary(st)
+                if fac is not None and dst != fac: raise HttpErr(403, "You can only propose transfers to your own facility.")
+                st = _demo_get(tok); _, R = _demo_summary(st, fac)
                 match = next((t for t in R["transfers"] if (t["src"], t["dst"], t["medicine"]) == (src, dst, med)), None)
                 if not match or qty > match["qty"]: raise HttpErr(422, "This transfer is not supported by the current recommendations.")
                 tid = st["next_id"]; st["next_id"] += 1
                 st["transfers"].insert(0, {"id": tid, "src": src, "dst": dst, "src_name": match["src_name"], "dst_name": match["dst_name"],
                                            "medicine": med, "medicine_name": match["medicine_name"], "qty": qty, "status": "proposed"})
-                return self.send(201, {"id": tid, "state": _demo_payload(tok)})
+                return self.send(201, {"id": tid, "state": _demo_payload(tok, fac)})
             if m == "POST" and path.startswith("/api/demo/transfers/") and path.endswith("/approve"):
                 try: tid = int(path.split("/")[4])
                 except ValueError: raise HttpErr(404, "Not found.")
                 st = _demo_get(tok)
                 t = next((x for x in st["transfers"] if x["id"] == tid), None)
                 if not t: raise HttpErr(404, "Transfer not found.")
+                if fac is not None and t["src"] != fac: raise HttpErr(403, "You can only approve transfers from your own facility.")
                 if t["status"] != "proposed": raise HttpErr(409, "Transfer already processed.")
                 with conn() as c:
                     s = c.execute("SELECT id,qty,safety FROM inventory WHERE facility_id=? AND medicine_id=?", (t["src"], t["medicine"])).fetchone()
@@ -469,15 +544,16 @@ class H(BaseHTTPRequestHandler):
                 if sq - t["qty"] < s["safety"]: raise HttpErr(422, "Stock has changed; the source can no longer spare this quantity.")
                 st["inv"][str(s["id"])] = sq - t["qty"]; st["inv"][str(d["id"])] = dq + t["qty"]
                 t["status"] = "executed"
-                return self.send(200, {"id": tid, "status": "executed", "state": _demo_payload(tok)})
+                return self.send(200, {"id": tid, "status": "executed", "state": _demo_payload(tok, fac)})
             if (m, path) == ("POST", "/api/demo/procurement"):
                 f_id, m_id = need_int(body, "facility", 1, 10**6), need_int(body, "medicine", 1, 10**6)
+                if fac is not None and f_id != fac: raise HttpErr(403, "You can only decide procurement for your own facility.")
                 status = str(body.get("status", ""))
                 if status not in ("approved", "deferred", "pending"): raise HttpErr(422, "Invalid decision status.")
                 st = _demo_get(tok); key = f"{f_id}-{m_id}"
                 if status == "pending": st["procurement"].pop(key, None)
                 else: st["procurement"][key] = status
-                return self.send(200, _demo_payload(tok))
+                return self.send(200, _demo_payload(tok, fac))
             raise HttpErr(404, "Not found.")
         if (m, path) == ("GET", "/api/me"): return self.send(200, {"username": user["username"], "role": role, "facility_id": user["facility_id"], "visitor": self.visitor()})
         if path == "/api/audit":
@@ -504,6 +580,7 @@ class H(BaseHTTPRequestHandler):
             except ValueError: raise HttpErr(422, "Invalid page.")
             return self.send(200, dict(summary=summary, items=R[sec][page * lim:(page + 1) * lim], page=page, total=len(R[sec]), limit=lim))
         if (m, path) == ("GET", "/api/example"):
+            if fac is not None: raise HttpErr(403, "This worked example includes multiple facilities.")
             d = recs()
             with conn() as c:
                 fs = c.execute("SELECT id,name FROM facilities WHERE name IN ('Facility A','Facility B','Facility C') ORDER BY name").fetchall()
@@ -527,14 +604,17 @@ class H(BaseHTTPRequestHandler):
             return self.send(200, dict(facility_name=i["fn"], medicine_name=i["mn"], qty=i["qty"], rate=round(i["rate"], 2), lead_days=i["lead"], safety=i["safety"],
                 expiry=i["expiry"], cover=cover, projected=[max(0, round(i["qty"] - i["rate"] * d, 1)) for d in range(31)], history=hist))
         if (m, path) == ("GET", "/api/map"):
-            d = recs(); risk, surplus, links = defaultdict(int), defaultdict(int), d["transfers"][:25]
-            for x in d["risks"]: risk[x["facility"]] += 1
-            for t in d["transfers"]: surplus[t["src"]] += t["qty"]
-            keep = None if fac is None else {fac} | {t["src"] for t in d["transfers"] if t["dst"] == fac} | {t["dst"] for t in d["transfers"] if t["src"] == fac}
+            d = recs()
+            map_transfers = d["transfers"] if fac is None else [t for t in d["transfers"] if fac in (t["src"], t["dst"])]
+            keep = None if fac is None else {fac} | {t["src"] for t in map_transfers} | {t["dst"] for t in map_transfers}
+            risk, surplus, links = defaultdict(int), defaultdict(int), map_transfers[:25]
+            for x in d["risks"]:
+                if keep is None or x["facility"] in keep: risk[x["facility"]] += 1
+            for t in map_transfers: surplus[t["src"]] += t["qty"]
             with conn() as c: fs = c.execute("SELECT id,name,x,y FROM facilities WHERE x<1500").fetchall()
             return self.send(200, dict(facilities=[dict(id=f["id"], name=f["name"], x=f["x"], y=f["y"], at_risk=risk.get(f["id"], 0), surplus_units=surplus.get(f["id"], 0))
                                                    for f in fs if keep is None or f["id"] in keep],
-                                       links=[dict(src=t["src"], dst=t["dst"], medicine_name=t["medicine_name"], qty=t["qty"]) for t in links if keep is None or (t["src"] in keep and t["dst"] in keep)]))
+                                       links=[dict(src=t["src"], dst=t["dst"], medicine_name=t["medicine_name"], qty=t["qty"]) for t in links]))
         if (m, path) == ("GET", "/api/ai"):
             try: lim = max(1, min(int(q.get("limit", 4)), 25))
             except ValueError: raise HttpErr(422, "Invalid limit.")
@@ -590,13 +670,22 @@ class H(BaseHTTPRequestHandler):
         if (m, path) == ("POST", "/api/transfers"):
             src, dst, med, qty = (need_int(body, k, 1, 10**6) for k in ("src", "dst", "medicine", "qty"))
             if role == "researcher" or (role == "manager" and dst != fac): raise HttpErr(403, "Not permitted.")
-            match = next((t for t in recs()["transfers"] if (t["src"], t["dst"], t["medicine"]) == (src, dst, med)), None)
-            if not match or qty > match["qty"]: raise HttpErr(422, "This transfer is not supported by the current recommendations.")
             with conn() as c:
-                if c.execute("SELECT 1 FROM transfers WHERE src=? AND dst=? AND medicine_id=? AND status='proposed'", (src, dst, med)).fetchone():
-                    raise HttpErr(409, "This transfer is already proposed.")
-                tid = c.execute("INSERT INTO transfers(src,dst,medicine_id,qty,created_by) VALUES(?,?,?,?,?)", (src, dst, med, qty, user["id"])).lastrowid
-                audit(c, user["id"], "transfer_proposed", {"id": tid, "src": src, "dst": dst, "medicine": med, "qty": qty})
+                c.execute("BEGIN IMMEDIATE")
+                try:
+                    rows = [dict(x) for x in c.execute(SQL_ROWS)]
+                    prop = [tuple(x) for x in c.execute("SELECT src,dst,medicine_id,qty FROM transfers WHERE status='proposed'")]
+                    current = analyze(rows, date.today(), prop)
+                    match = next((t for t in current["transfers"] if (t["src"], t["dst"], t["medicine"]) == (src, dst, med)), None)
+                    if not match or qty > match["qty"]: raise HttpErr(422, "This transfer is not supported by the current recommendations.")
+                    if c.execute("SELECT 1 FROM transfers WHERE src=? AND dst=? AND medicine_id=? AND status='proposed'", (src, dst, med)).fetchone():
+                        raise HttpErr(409, "This transfer is already proposed.")
+                    tid = c.execute("INSERT INTO transfers(src,dst,medicine_id,qty,created_by) VALUES(?,?,?,?,?)", (src, dst, med, qty, user["id"])).lastrowid
+                    audit(c, user["id"], "transfer_proposed", {"id": tid, "src": src, "dst": dst, "medicine": med, "qty": qty})
+                    c.execute("COMMIT")
+                except BaseException:
+                    c.execute("ROLLBACK")
+                    raise
             VER[0] += 1; return self.send(201, {"id": tid})
         if m == "POST" and path.startswith("/api/transfers/") and path.endswith("/approve"):
             try: tid = int(path.split("/")[3])
@@ -608,9 +697,20 @@ class H(BaseHTTPRequestHandler):
                     if not t: raise HttpErr(404, "Transfer not found.")
                     if role != "admin" and not (role == "manager" and fac == t["src"]): raise HttpErr(403, "Only the supplying facility's manager or an administrator can approve.")
                     if t["status"] != "proposed": raise HttpErr(409, "Transfer already processed.")
-                    s = c.execute("SELECT * FROM inventory WHERE facility_id=? AND medicine_id=?", (t["src"], t["medicine_id"])).fetchone()
+                    s = c.execute("SELECT i.*,md.lead_days FROM inventory i JOIN medicines md ON md.id=i.medicine_id WHERE i.facility_id=? AND i.medicine_id=?", (t["src"], t["medicine_id"])).fetchone()
                     d = c.execute("SELECT * FROM inventory WHERE facility_id=? AND medicine_id=?", (t["dst"], t["medicine_id"])).fetchone()
                     if not s or not d or s["qty"] - t["qty"] < s["safety"]: raise HttpErr(422, "Stock has changed; the source can no longer spare this quantity.")
+                    pending_out = c.execute("SELECT COALESCE(SUM(qty),0) FROM transfers WHERE src=? AND medicine_id=? AND status='proposed'", (t["src"], t["medicine_id"])).fetchone()[0]
+                    target = s["rate"] * (s["lead_days"] + TARGET_DAYS) + s["safety"]
+                    if s["qty"] - pending_out < target: raise HttpErr(422, "Pending transfers would take the source below its target stock.")
+                    rows = [dict(x) for x in c.execute(SQL_ROWS)]
+                    pending = [tuple(x) for x in c.execute(
+                        "SELECT src,dst,medicine_id,qty FROM transfers WHERE status='proposed' AND id<>?", (tid,))]
+                    current = analyze(rows, date.today(), pending)
+                    match = next((x for x in current["transfers"]
+                                  if (x["src"], x["dst"], x["medicine"]) == (t["src"], t["dst"], t["medicine_id"])), None)
+                    if not match or t["qty"] > match["qty"]:
+                        raise HttpErr(422, "Transfer is no longer supported by current recommendations.")
                     c.execute("UPDATE inventory SET qty=qty-? WHERE id=?", (t["qty"], s["id"])); c.execute("UPDATE inventory SET qty=qty+? WHERE id=?", (t["qty"], d["id"]))
                     c.execute("UPDATE transfers SET status='executed',approved_by=? WHERE id=?", (user["id"], tid))
                     audit(c, user["id"], "transfer_approved", {"id": tid, "qty": t["qty"], "src": t["src"], "dst": t["dst"]})
@@ -619,8 +719,15 @@ class H(BaseHTTPRequestHandler):
             VER[0] += 1; return self.send(200, {"id": tid, "status": "executed"})
         raise HttpErr(404, "Not found.")
 
+class RequestTimeoutHTTPServer(ThreadingHTTPServer):
+    request_timeout = 10
+    def get_request(self):
+        request, client_address = super().get_request()
+        request.settimeout(self.request_timeout)
+        return request, client_address
+
 def serve(port=8000, host="127.0.0.1"):
-    srv = ThreadingHTTPServer((host, port), H); srv.daemon_threads = True; return srv
+    srv = RequestTimeoutHTTPServer((host, port), H); srv.daemon_threads = True; return srv
 
 if __name__ == "__main__":
     if not os.path.exists(os.environ.get("MS_DB", os.path.join(HERE, "medsupply.db"))):

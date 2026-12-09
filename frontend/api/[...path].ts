@@ -34,6 +34,12 @@ export default {
       const value = request.headers.get(name)
       if (value) headers.set(name, value)
     }
+    const clientIp = request.headers.get("x-vercel-forwarded-for")
+    const proxySecret = process.env.MS_PROXY_SECRET
+    if (clientIp && proxySecret) {
+      headers.set("X-MS-Client-IP", clientIp)
+      headers.set("X-MS-Proxy-Secret", proxySecret)
+    }
 
     try {
       const result = await fetch(upstream, {
