@@ -37,7 +37,7 @@ export default function Reports() {
     Promise.all([
       api<RecommendationsResponse>('GET', '/api/recommendations'),
       api<EvaluationResponse>('GET', '/api/evaluation'),
-      api<ExampleResponse>('GET', '/api/example'),
+      api<ExampleResponse>('GET', '/api/example').catch(() => null),
     ])
       .then(([rec, ev, ex]) => {
         if (cancelled) return

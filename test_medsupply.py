@@ -320,7 +320,11 @@ class Api(unittest.TestCase):
         ms.seed(n_fac=30, n_med=20, per=8, password=PW)
         with ms.conn() as c:
             c.execute("INSERT INTO users(username,pw,role,facility_id) VALUES('manager3',?, 'manager',3)", (ms.hash_pw(PW),))
-        cls.srv = ms.serve(0); cls.port = cls.srv.server_address[1]
+        # The concurrency regression test opens eight connections together. Use a test-only
+        # listener backlog larger than that burst so Windows can queue them before accept().
+        class TestServer(ms.RequestTimeoutHTTPServer):
+            request_queue_size = 16
+        cls.srv = TestServer(("127.0.0.1", 0), ms.H); cls.port = cls.srv.server_address[1]
         threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
     @classmethod
     def tearDownClass(cls): cls.srv.shutdown()
@@ -1122,6 +1126,19 @@ class Api(unittest.TestCase):
         ck = self.login("admin"); b = self.call("PATCH", "/api/inventory/abc", {"qty": 1}, ck=ck)
         self.assertEqual(b[0], 404); self.assertNotIn("Traceback", json.dumps(b[1]))
         self.assertEqual(self.call("PATCH", "/api/inventory/99999999", {"qty": 1}, ck=ck)[0], 404)   # missing record
+    def test_inventory_update_and_audit_roll_back_together(self):
+        ck = self.login("admin"); self.setup_scenario(); inventory_id = self.inv_id(1)
+        with ms.conn() as c:
+            before_qty = c.execute("SELECT qty FROM inventory WHERE id=?", (inventory_id,)).fetchone()[0]
+            before_events = c.execute("SELECT COUNT(*) FROM audit WHERE action='inventory_update'").fetchone()[0]
+        with patch.object(ms, "audit", side_effect=sqlite3.IntegrityError("injected audit failure")):
+            with self.assertLogs(level="ERROR"):
+                status, body, _ = self.call("PATCH", f"/api/inventory/{inventory_id}", {"qty": before_qty + 1}, ck=ck)
+        self.assertEqual(status, 500)
+        self.assertEqual(body, {"error": "Something went wrong. Please try again."})
+        with ms.conn() as c:
+            self.assertEqual(c.execute("SELECT qty FROM inventory WHERE id=?", (inventory_id,)).fetchone()[0], before_qty)
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM audit WHERE action='inventory_update'").fetchone()[0], before_events)
     def test_s13_public_session_is_read_only(self):
         s, b, h = self.call("GET", "/api/session")
         self.assertEqual((s, b["role"]), (200, "admin"))   # open mode: every visitor is an administrator

@@ -1041,10 +1041,16 @@ class H(BaseHTTPRequestHandler):
             except ValueError: raise HttpErr(404, "Not found.")
             qty = need_int(body, "qty", 0, 10**6)
             with conn() as c:
-                r = c.execute("SELECT * FROM inventory WHERE id=?", (iid,)).fetchone()
-                if not r or (fac is not None and r["facility_id"] != fac): raise HttpErr(404, "Record not found.")
-                c.execute("UPDATE inventory SET qty=? WHERE id=?", (qty, iid))
-                audit(c, user["id"], "inventory_update", {"id": iid, "old": r["qty"], "new": qty})
+                c.execute("BEGIN IMMEDIATE")
+                try:
+                    r = c.execute("SELECT * FROM inventory WHERE id=?", (iid,)).fetchone()
+                    if not r or (fac is not None and r["facility_id"] != fac): raise HttpErr(404, "Record not found.")
+                    c.execute("UPDATE inventory SET qty=? WHERE id=?", (qty, iid))
+                    audit(c, user["id"], "inventory_update", {"id": iid, "old": r["qty"], "new": qty})
+                    c.execute("COMMIT")
+                except BaseException:
+                    if c.in_transaction: c.execute("ROLLBACK")
+                    raise
             VER[0] += 1; return self.send(200, {"id": iid, "qty": qty})
         transfer_response = self.transfer_route(m, path, body, user, role, fac)
         if transfer_response is not None:
