@@ -1,41 +1,198 @@
-# CrysisLysis React frontend
+# CrysisLysis
 
-This is the active React and TypeScript frontend for CrysisLysis, a medicine supply intelligence demo. It presents synthetic inventory and consumption analysis, including stockout and expiry risks, proposed transfers, and procurement recommendations. The Python backend remains the source of API behavior, authentication, calculations and SQLite persistence. The original vanilla frontend at the repository root (`index.html` and `static/`) is retained; Python still serves it at `/` for legacy use.
+**AI-assisted medicine supply intelligence for smarter inventory management and redistribution.**
 
-## Run locally
+[![Live Demo](https://img.shields.io/badge/Live%20Demo-Visit%20CrysisLysis-16a34a?style=for-the-badge)](https://crysislysis-frontend.vercel.app/)
 
-Start the Python backend from the repository root in one terminal:
+CrysisLysis is a medicine supply intelligence platform that helps identify potential stockouts, detect expiry and surplus risks, estimate procurement requirements, and recommend feasible medicine redistribution between healthcare facilities.
 
-```sh
+Instead of treating inventory shortages and excess stock as isolated problems, CrysisLysis brings supply analysis and redistribution recommendations into one decision-support workflow.
+
+**AI recommends. Authorised humans decide.**
+
+> **Demo notice:** CrysisLysis is a demonstration and decision-support project. It currently uses synthetic facility inventory and consumption data. It is not a clinical system, and its outputs should not be treated as real-world medical or procurement advice.
+
+## Live Application
+
+**Try it here:** https://crysislysis-frontend.vercel.app/
+
+The frontend is deployed on Vercel, with the Python API hosted separately on Railway.
+
+## Key Features
+
+- **Stockout Prediction:** Identifies medicines at risk of running out based on recent consumption and available stock.
+- **Expiry Risk Detection:** Highlights medicines approaching expiry and potential inventory waste.
+- **Surplus Identification:** Detects stock that may be available for redistribution without compromising the supplying facility's requirements.
+- **Intelligent Redistribution:** Evaluates potential transfers between facilities while checking stock constraints, safety requirements and feasibility.
+- **Procurement Estimation:** Estimates additional procurement requirements after considering available stock and pending transfers.
+- **Explainable Recommendations:** Provides calculated reasoning behind suggested actions rather than presenting unexplained recommendations.
+- **Human-in-the-Loop Approval:** Transfer proposals require authorisation from permitted personnel before execution.
+- **Role-Based Access:** Separates administrative, facility-management and read-only researcher access.
+- **Auditability:** Records operational actions to support accountability.
+
+## How It Works
+
+1. **Analyse:** Evaluate facility inventory and consumption data.
+2. **Identify:** Detect stockout risks, surplus inventory and expiry exposure.
+3. **Recommend:** Identify feasible redistribution opportunities and procurement requirements.
+4. **Validate:** Check transfer quantities against stock constraints and facility requirements.
+5. **Approve:** Require authorised human approval before a proposed transfer is executed.
+
+## Technology Stack
+
+| Layer | Technologies |
+|---|---|
+| Frontend | React, TypeScript, Vite |
+| Backend | Python, standard-library HTTP server |
+| Database | SQLite |
+| API | JSON-based REST-style endpoints |
+| Frontend hosting | Vercel |
+| Backend hosting | Railway |
+| Deployment | Docker |
+
+## Architecture
+
+- `frontend/` — Active React and TypeScript application.
+- `frontend/api/` — Vercel serverless API proxy forwarding requests to the Python backend.
+- `medsupply.py` — Backend API, authentication, SQLite persistence and supply-analysis engine.
+- `test_medsupply.py` — Backend unit, integration and security tests.
+- `Dockerfile` — Container configuration for backend deployment.
+- `index.html` and `static/` — Retained original vanilla JavaScript application and legacy assets.
+
+The React frontend makes same-origin `/api` requests. In production, the Vercel API function forwards these requests to the Railway backend using the `BACKEND_URL` environment variable.
+
+## Local Development
+
+### Requirements
+
+- Python 3.12+
+- Node.js and npm
+
+The Python backend uses only the Python standard library.
+
+### 1. Clone the repository
+
+```bash
+git clone https://github.com/aykayrocks/CrysisLysis.git
+cd CrysisLysis
+```
+
+### 2. Start the backend
+
+From the repository root:
+
+```bash
 python medsupply.py
 ```
 
-Then start Vite in another:
+The backend starts locally on port `8000` by default and creates a seeded synthetic dataset when the database does not exist.
 
-```sh
+For local development, you can configure environment variables using `.env.example` as a reference.
+
+### 3. Start the frontend
+
+Open another terminal:
+
+```bash
 cd frontend
 npm install
 npm run dev
 ```
 
-Open the Vite URL, normally `http://127.0.0.1:5173`. Vite forwards same-origin `/api` requests to `http://127.0.0.1:8000`. Set `API_TARGET` to change the backend origin for local development. The backend has no third-party Python dependencies; Node.js/npm are required for the frontend.
+Open the Vite development URL shown in the terminal, usually:
 
-## Build and test
-
-Create the production frontend bundle with:
-
-```sh
-npm run build
+```text
+http://localhost:5173
 ```
 
-Vite writes the static output to `dist/`. `npm run preview` serves that bundle locally, but it does not configure production API routing. Run backend tests from the repository root:
+Vite proxies API requests to the local Python backend. Set `API_TARGET` if the backend runs at a different address.
 
-```sh
+## Running Tests
+
+From the repository root:
+
+```bash
 python -m unittest -v test_medsupply
 ```
 
+### Build the frontend
+
+```bash
+cd frontend
+npm run build
+```
+
+The production build is generated in `frontend/dist/`.
+
 ## Deployment
 
-For Vercel, set the project root to `frontend`. `api/[...path].ts` is a Node function that proxies `/api/*` to the backend origin in the server-side `BACKEND_URL` environment variable. Configure that variable in Vercel before deploying: it must be the deployed Python backend's HTTPS origin only, without a path or credentials. The repository intentionally has no backend URL. The function preserves the browser's same-origin session cookie flow and forwards backend cookie attributes such as `Secure` and `SameSite=Strict`; it does not enable CORS.
+The application is deployed using two separate services:
 
-Host the Python backend separately using the root `Dockerfile`. Mount persistent storage at `/data` for `/data/medsupply.db`, use one backend instance because sessions, rate limits and demo state are in memory, and respect the host-assigned `PORT`. For proxy-aware rate limiting, configure the backend's `MS_TRUSTED_PROXIES` only with direct trusted-proxy IP ranges. Deployment also requires HTTPS and an initial seeded admin password. See the root `README.md` for full deployment prerequisites and limitations. No deployment has been performed.
+- **Frontend:** Vercel, with `frontend/` configured as the project root.
+- **Backend:** Railway, using the root `Dockerfile`.
+
+The Vercel project requires the following environment variable:
+
+```text
+BACKEND_URL=https://your-backend-domain
+```
+
+Use the HTTPS origin of the deployed backend, without an API path, credentials, query string or fragment.
+
+The backend uses SQLite and requires persistent storage mounted at `/data`, with:
+
+```text
+MS_DB=/data/medsupply.db
+```
+
+The backend stores session records, rate-limit counters and demo state in process memory. It should run as a single backend instance unless these components are redesigned for shared persistence.
+
+## Methodology and Limitations
+
+CrysisLysis currently uses deterministic supply-analysis calculations rather than a trained machine-learning model or LLM.
+
+- Demand estimates are based on recent consumption.
+- Stockout, surplus, expiry and procurement assessments use calculated inventory constraints.
+- Transfer proposals are checked for feasibility before being recommended.
+- All demonstration inventory and consumption data is synthetic.
+- Consumption is represented weekly.
+- Expiry calculations are not batch-level.
+- Forecasts do not currently account for seasonality.
+- Transportation is represented using distance.
+- SQLite data is not encrypted at rest.
+- Sessions and rate-limit counters are stored in memory.
+
+These limitations are important when interpreting recommendations. The platform demonstrates an inventory decision-support workflow, not a validated real-world supply-chain forecasting system.
+
+## Project Structure
+
+```text
+CrysisLysis/
+├── frontend/
+│   ├── api/
+│   └── src/
+├── static/
+├── docs/
+│   ├── migration/
+│   └── screenshots/
+├── medsupply.py
+├── test_medsupply.py
+├── Dockerfile
+├── .env.example
+├── README.md
+└── index.html
+```
+
+## Future Scope
+
+Potential directions for further development include:
+
+- Machine-learning-based demand forecasting.
+- Seasonality-aware consumption modelling.
+- Batch-level expiry tracking.
+- More detailed transportation and logistics modelling.
+- Validation using real-world, appropriately governed healthcare supply data.
+
+---
+
+**CrysisLysis — Turning medicine supply data into actionable decisions.**
